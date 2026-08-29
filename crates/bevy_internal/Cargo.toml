@@ -287,8 +287,14 @@ bevy_sprite_render = [
   "bevy_gizmos_render?/bevy_sprite_render",
 ]
 bevy_ui_render = ["dep:bevy_ui_render", "bevy_sprite_render", "bevy_ui"]
-# Feathers ships its built-in icons as PNGs, so enable the PNG feature
-bevy_feathers = ["dep:bevy_feathers", "svg"]
+# Feathers, including the parts that are drawn with `bevy_render` UI materials
+# (the alpha-pattern checkerboard and the `color_plane` / `color_wheel` gradients).
+bevy_feathers = ["bevy_feathers_core", "bevy_feathers/render_materials"]
+# Feathers without its `bevy_render` half: themes, layout, cursors and every
+# control, with no `bevy_render`/`bevy_shader`/`bevy_ui_render` in the
+# dependency graph. For projects that drive Bevy UI with a custom renderer.
+# Feathers ships its built-in icons as SVGs, so enable the SVG feature.
+bevy_feathers_core = ["dep:bevy_feathers", "svg"]
 bevy_inspector = ["dep:bevy_inspector", "bevy_feathers", "bevy_gizmos"]
 inspector = ["bevy_inspector"]
 bevy_solari = ["dep:bevy_solari", "bevy_pbr"]
@@ -593,7 +599,7 @@ bevy_gilrs = { path = "../bevy_gilrs", optional = true, version = "0.20.0-dev" }
 bevy_gizmos = { path = "../bevy_gizmos", optional = true, version = "0.20.0-dev", default-features = false }
 bevy_gizmos_render = { path = "../bevy_gizmos_render", optional = true, version = "0.20.0-dev", default-features = false }
 bevy_gltf = { path = "../bevy_gltf", optional = true, version = "0.20.0-dev" }
-bevy_feathers = { path = "../bevy_feathers", optional = true, version = "0.20.0-dev" }
+bevy_feathers = { path = "../bevy_feathers", optional = true, version = "0.20.0-dev", default-features = false }
 bevy_inspector = { path = "../bevy_inspector", optional = true, version = "0.20.0-dev" }
 bevy_image = { path = "../bevy_image", optional = true, version = "0.20.0-dev" }
 bevy_shader = { path = "../bevy_shader", optional = true, version = "0.20.0-dev" }
