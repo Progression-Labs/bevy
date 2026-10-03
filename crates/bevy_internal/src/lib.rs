@@ -32,6 +32,8 @@ pub use bevy_audio as audio;
 #[cfg(all(feature = "bevy_bsn", not(feature = "bsn_asset")))]
 pub use bevy_bsn as bsn;
 #[cfg(feature = "bsn_asset")]
+pub use bevy_bsn_syntax as bsn;
+#[cfg(feature = "bsn_asset")]
 pub use bevy_bsn_asset as bsn_asset;
 #[cfg(feature = "bevy_camera")]
 pub use bevy_camera as camera;
