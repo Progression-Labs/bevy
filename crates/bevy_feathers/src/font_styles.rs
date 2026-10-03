@@ -5,7 +5,7 @@ use bevy_ecs::{
     component::Component,
     lifecycle::Insert,
     observer::On,
-    reflect::ReflectComponent,
+    reflect::{ReflectComponent, ReflectFromTemplate},
     resource::Resource,
     system::{Commands, Query},
     template::FromTemplate,
@@ -19,8 +19,9 @@ use crate::{constants::fonts, theme::ThemedText};
 /// A component which, when inserted on an entity, will load the given font and propagate it
 /// downward to any child text entity that has the [`ThemedText`] marker.
 #[derive(Component, Default, Clone, Debug, Reflect, FromTemplate)]
-#[reflect(Component, Default)]
+#[reflect(Component, Default, FromTemplate)]
 #[require(ThemedText, PropagateOver::<TextFont>)]
+#[template(reflect)]
 pub struct InheritableFont {
     /// The font source. This can be a font family list such as [`fonts::SANS`], which allows
     /// glyphs missing from one font to fall back to the next.

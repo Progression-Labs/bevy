@@ -28,8 +28,11 @@ pub use bevy_app as app;
 pub use bevy_asset as asset;
 #[cfg(feature = "bevy_audio")]
 pub use bevy_audio as audio;
-#[cfg(feature = "bevy_bsn")]
+// The `.bsn` syntax crate the asset loader reads with; upstream's parser where that is off.
+#[cfg(all(feature = "bevy_bsn", not(feature = "bsn_asset")))]
 pub use bevy_bsn as bsn;
+#[cfg(feature = "bsn_asset")]
+pub use bevy_bsn_asset as bsn_asset;
 #[cfg(feature = "bevy_camera")]
 pub use bevy_camera as camera;
 #[cfg(feature = "bevy_camera_controller")]

@@ -14,7 +14,7 @@ use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
     message::MessageReader,
-    reflect::ReflectComponent,
+    reflect::{ReflectComponent, ReflectFromTemplate},
     resource::Resource,
     system::{Local, Res, ResMut},
     template::FromTemplate,
@@ -134,7 +134,8 @@ pub struct BlendGraph {
 #[derive(
     Component, Clone, Debug, Default, Deref, DerefMut, Reflect, PartialEq, Eq, From, FromTemplate,
 )]
-#[reflect(Component, Default, Clone)]
+#[reflect(Component, Default, Clone, FromTemplate)]
+#[template(reflect)]
 pub struct BlendGraphHandle(pub Handle<BlendGraph>);
 
 impl From<BlendGraphHandle> for AssetId<BlendGraph> {

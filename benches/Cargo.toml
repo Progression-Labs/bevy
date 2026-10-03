@@ -34,6 +34,7 @@ bevy_camera = { path = "../crates/bevy_camera", optional = true }
 bevy_mesh = { path = "../crates/bevy_mesh", optional = true }
 bevy_asset = { path = "../crates/bevy_asset", optional = true }
 bevy_render = { path = "../crates/bevy_render", optional = true }
+bevy_bsn_asset = { path = "../crates/bevy_bsn_asset", optional = true }
 bevy_scene = { path = "../crates/bevy_scene", optional = true }
 bevy_tasks = { path = "../crates/bevy_tasks", optional = true }
 bevy_text = { path = "../crates/bevy_text", optional = true }
@@ -119,6 +120,7 @@ bench_render = [
 
 bench_scene = [
   "dep:bevy_scene",
+  "dep:bevy_bsn_asset",
   "dep:bevy_app",
   "dep:bevy_asset",
   "dep:bevy_ecs",
