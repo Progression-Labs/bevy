@@ -9,9 +9,9 @@ use self::sealed::StateSetSealed;
 
 use super::{
     computed_states::ComputedStates, internal_apply_state_transition, last_transition, run_enter,
-    run_exit, run_transition, sub_states::SubStates, take_next_state, transition_pending,
-    ApplyStateTransition, EnterSchedules, ExitSchedules, NextState, PreviousState, State,
-    StateTransitionEvent, StateTransitionSystems, States, TransitionSchedules,
+    run_exit, run_transition, sub_states::SubStates, take_next_state, ApplyStateTransition,
+    EnterSchedules, ExitSchedules, NextState, PreviousState, State, StateTransitionEvent,
+    StateTransitionSystems, States, TransitionSchedules,
 };
 
 mod sealed {
@@ -129,15 +129,11 @@ impl<S: InnerStateSet> StateSet for S {
                 .after(ApplyStateTransition::<S::RawState>::default()),
             ExitSchedules::<T>::default()
                 .in_set(StateTransitionSystems::ExitSchedules)
-                .before(ExitSchedules::<S::RawState>::default())
-                .run_if(transition_pending::<T>),
-            TransitionSchedules::<T>::default()
-                .in_set(StateTransitionSystems::TransitionSchedules)
-                .run_if(transition_pending::<T>),
+                .before(ExitSchedules::<S::RawState>::default()),
+            TransitionSchedules::<T>::default().in_set(StateTransitionSystems::TransitionSchedules),
             EnterSchedules::<T>::default()
                 .in_set(StateTransitionSystems::EnterSchedules)
-                .after(EnterSchedules::<S::RawState>::default())
-                .run_if(transition_pending::<T>),
+                .after(EnterSchedules::<S::RawState>::default()),
         ));
 
         schedule
@@ -232,15 +228,11 @@ impl<S: InnerStateSet> StateSet for S {
                 .after(ApplyStateTransition::<S::RawState>::default()),
             ExitSchedules::<T>::default()
                 .in_set(StateTransitionSystems::ExitSchedules)
-                .before(ExitSchedules::<S::RawState>::default())
-                .run_if(transition_pending::<T>),
-            TransitionSchedules::<T>::default()
-                .in_set(StateTransitionSystems::TransitionSchedules)
-                .run_if(transition_pending::<T>),
+                .before(ExitSchedules::<S::RawState>::default()),
+            TransitionSchedules::<T>::default().in_set(StateTransitionSystems::TransitionSchedules),
             EnterSchedules::<T>::default()
                 .in_set(StateTransitionSystems::EnterSchedules)
-                .after(EnterSchedules::<S::RawState>::default())
-                .run_if(transition_pending::<T>),
+                .after(EnterSchedules::<S::RawState>::default()),
         ));
 
         schedule
@@ -304,15 +296,12 @@ macro_rules! impl_state_set_sealed_tuples {
                         $(.after(ApplyStateTransition::<$param::RawState>::default()))*,
                     ExitSchedules::<T>::default()
                         .in_set(StateTransitionSystems::ExitSchedules)
-                        $(.before(ExitSchedules::<$param::RawState>::default()))*
-                        .run_if(transition_pending::<T>),
+                        $(.before(ExitSchedules::<$param::RawState>::default()))*,
                     TransitionSchedules::<T>::default()
-                        .in_set(StateTransitionSystems::TransitionSchedules)
-                        .run_if(transition_pending::<T>),
+                        .in_set(StateTransitionSystems::TransitionSchedules),
                     EnterSchedules::<T>::default()
                         .in_set(StateTransitionSystems::EnterSchedules)
-                        $(.after(EnterSchedules::<$param::RawState>::default()))*
-                        .run_if(transition_pending::<T>),
+                        $(.after(EnterSchedules::<$param::RawState>::default()))*,
                 ));
 
                 schedule
@@ -374,15 +363,12 @@ macro_rules! impl_state_set_sealed_tuples {
                         $(.after(ApplyStateTransition::<$param::RawState>::default()))*,
                     ExitSchedules::<T>::default()
                         .in_set(StateTransitionSystems::ExitSchedules)
-                        $(.before(ExitSchedules::<$param::RawState>::default()))*
-                        .run_if(transition_pending::<T>),
+                        $(.before(ExitSchedules::<$param::RawState>::default()))*,
                     TransitionSchedules::<T>::default()
-                        .in_set(StateTransitionSystems::TransitionSchedules)
-                        .run_if(transition_pending::<T>),
+                        .in_set(StateTransitionSystems::TransitionSchedules),
                     EnterSchedules::<T>::default()
                         .in_set(StateTransitionSystems::EnterSchedules)
-                        $(.after(EnterSchedules::<$param::RawState>::default()))*
-                        .run_if(transition_pending::<T>),
+                        $(.after(EnterSchedules::<$param::RawState>::default()))*,
                 ));
 
                 schedule
