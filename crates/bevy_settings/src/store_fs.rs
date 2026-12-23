@@ -79,16 +79,25 @@ impl SettingsStore {
     ///
     /// # Arguments
     /// * `filename` - The name of the settings file, without the file extension.
-    pub(crate) fn load(&self, filename: &str) -> Result<Option<toml::Table>, Damaged> {
+    /// * `move_damaged` - Whether one that cannot be read may be moved.
+    pub(crate) fn load(
+        &self,
+        filename: &str,
+        move_damaged: bool,
+    ) -> Result<Option<toml::Table>, Damaged> {
         let Some(base_path) = &self.base_path else {
             return Ok(None);
         };
 
         let file_path = base_path.join(format!("{filename}.toml"));
         decode_toml_file(&file_path).map_err(|why| {
-            let kept = set_aside(&file_path)
-                .inspect_err(|e| warn!("Could not move {} aside: {e}", file_path.display()))
-                .ok()
+            let kept = move_damaged
+                .then(|| set_aside(&file_path))
+                .and_then(|moved| {
+                    moved
+                        .inspect_err(|e| warn!("Could not move {} aside: {e}", file_path.display()))
+                        .ok()
+                })
                 .map(|kept| kept.display().to_string());
             Damaged { why, kept }
         })
@@ -195,12 +204,12 @@ pub(crate) mod tests {
             fs::write(dir.0.join("audio.toml"), broken).unwrap();
             let kept = dir.0.join(name);
             assert_eq!(
-                store.load("audio").unwrap_err().kept,
+                store.load("audio", true).unwrap_err().kept,
                 Some(kept.display().to_string())
             );
             store.save("audio", &table(3)).unwrap();
             assert_eq!(text(&kept).as_deref(), Some(broken));
         }
-        assert_eq!(store.load("audio"), Ok(Some(table(3))));
+        assert_eq!(store.load("audio", true), Ok(Some(table(3))));
     }
 }

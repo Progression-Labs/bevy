@@ -49,7 +49,12 @@ impl SettingsStore {
     ///
     /// # Arguments
     /// * `filename` - The name of the settings file, without the file extension.
-    pub(crate) fn load(&self, filename: &str) -> Result<Option<toml::Table>, Damaged> {
+    /// * `copy_damaged` - Whether one that cannot be read may be copied.
+    pub(crate) fn load(
+        &self,
+        filename: &str,
+        copy_damaged: bool,
+    ) -> Result<Option<toml::Table>, Damaged> {
         let key = self.storage_key(filename);
         let Some((storage, text)) =
             storage().and_then(|s| s.get_item(&key).ok().flatten().map(|text| (s, text)))
@@ -66,9 +71,7 @@ impl SettingsStore {
                 .expect("the names do not run out");
             Damaged {
                 why: e.to_string(),
-                kept: storage
-                    .set_item(&free, &text)
-                    .is_ok()
+                kept: (copy_damaged && storage.set_item(&free, &text).is_ok())
                     .then(|| format!("local storage `{free}`")),
             }
         })

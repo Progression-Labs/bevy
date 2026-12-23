@@ -136,6 +136,10 @@ use store_wasm::SettingsStore;
 pub struct SettingsPlugin {
     /// The unique name of the application.
     pub app_name: String,
+    /// The files are only read: nothing is saved, and one that cannot be read stays where it is.
+    /// For a run whose settings are not the user's to find again (a test, a second copy of the
+    /// app beside the first).
+    pub read_only: bool,
 }
 
 impl SettingsPlugin {
@@ -143,7 +147,14 @@ impl SettingsPlugin {
     pub fn new(app_name: &str) -> Self {
         Self {
             app_name: app_name.to_string(),
+            read_only: false,
         }
+    }
+
+    /// With [`read_only`](Self::read_only) set as `read_only`.
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
     }
 }
 
@@ -163,11 +174,19 @@ impl Plugin for SettingsPlugin {
         app.add_message::<SettingsTrouble>();
         let world = app.world_mut();
         let mut file_index = build_settings_registry(&app_name, &types, last_save);
+        file_index.read_only = self.read_only;
 
         // Now load each of the toml files we discovered, and apply their properties to
         // the resources in the world.
         for (filename, manifest) in file_index.files.iter_mut() {
-            load_settings_file(world, &file_index.store, filename, manifest, &types);
+            load_settings_file(
+                world,
+                &file_index.store,
+                filename,
+                manifest,
+                &types,
+                self.read_only,
+            );
         }
 
         // Cache the index so that we don't have to do it again when saving (and also makes
@@ -346,6 +365,9 @@ struct SettingsFileRegistry {
 
     /// Timer used for batched saving.
     save_timer: Timer,
+
+    /// Nothing is saved ([`SettingsPlugin::read_only`]).
+    read_only: bool,
 }
 
 impl SettingsFileRegistry {
@@ -431,6 +453,9 @@ fn save_settings(world: &mut World, use_async: bool, force: bool) {
 
     let found = world.try_resource_scope(|world, mut registry: Mut<SettingsFileRegistry>| {
         let registry = &mut *registry;
+        if registry.read_only {
+            return;
+        }
         let mut trouble = Vec::new();
         let mut still_writing = false;
         for (filename, manifest) in registry.files.iter_mut() {
@@ -620,6 +645,7 @@ fn build_settings_registry(
         store: SettingsStore::new(app_name),
         files: HashMap::new(),
         save_timer: Timer::new(Duration::from_secs(1), TimerMode::Once),
+        read_only: false,
     };
     file_index.save_timer.pause(); // Ensure timer is initially paused
 
@@ -662,10 +688,11 @@ fn load_settings_file(
     filename: &str,
     manifest: &mut SettingsFileManifest,
     types: &TypeRegistry,
+    read_only: bool,
 ) {
     // Load the TOML file
     let file = store.location(filename);
-    let toml = match store.load(filename) {
+    let toml = match store.load(filename, !read_only) {
         Ok(Some(toml)) => Some(toml),
         Ok(None) => {
             // A fresh install has none yet: every setting starts at its default.
@@ -676,7 +703,7 @@ fn load_settings_file(
             manifest.held = kept.is_none();
             let now = match &kept {
                 Some(kept) => format!("kept as {kept}"),
-                None => "left there, and not saved to".to_string(),
+                None => "left where it is, and not saved to".to_string(),
             };
             error!("{file} could not be read: {now}. Its settings start at their defaults. {why}");
             world.write_message(SettingsTrouble::Damaged {
@@ -1650,6 +1677,7 @@ mod tests {
                 timer.unpause();
                 timer
             },
+            read_only: false,
         });
 
         // Simulate real time advancing
@@ -1691,7 +1719,7 @@ mod tests {
 
     /// An app whose counter is saved in `dir`, after its first frame.
     #[cfg(target_os = "linux")]
-    fn counter_app(dir: &store_fs::tests::Dir) -> App {
+    fn counter_app(dir: &store_fs::tests::Dir, read_only: bool) -> App {
         let mut app = App::new();
         app.add_plugins(bevy_app::TaskPoolPlugin::default());
         app.insert_resource(Time::<Real>::default());
@@ -1701,9 +1729,18 @@ mod tests {
         let types = app.world().resource::<AppTypeRegistry>().clone();
         let mut registry = build_settings_registry("test_app", &types.read(), Tick::new(0));
         registry.store = dir.store();
+        registry.read_only = read_only;
         let world = app.world_mut();
         for (filename, manifest) in registry.files.iter_mut() {
-            load_settings_file(world, &registry.store, filename, manifest, &types.read());
+            let types = types.read();
+            load_settings_file(
+                world,
+                &registry.store,
+                filename,
+                manifest,
+                &types,
+                read_only,
+            );
         }
         app.insert_resource(registry);
         app.add_systems(PostUpdate, (finish_saves, handle_delayed_save).chain());
@@ -1744,7 +1781,7 @@ mod tests {
     #[test]
     fn a_save_that_failed_is_told_once_and_tried_again() {
         let dir = store_fs::tests::Dir::new("again");
-        let mut app = counter_app(&dir);
+        let mut app = counter_app(&dir, false);
         SaveSettingsSync::Always.apply(app.world_mut());
         assert_eq!(told(&mut app), []);
 
@@ -1760,7 +1797,7 @@ mod tests {
             told(&mut app)[..],
             [SettingsTrouble::NotSaved { .. }]
         ));
-        assert_eq!(dir.store().load("settings"), Ok(Some(count(7))));
+        assert_eq!(dir.store().load("settings", true), Ok(Some(count(7))));
 
         // Still no room: tried, and not told again.
         full();
@@ -1771,7 +1808,7 @@ mod tests {
 
         frame(&mut app, TRY_AGAIN.as_secs());
         frame(&mut app, 0);
-        assert_eq!(dir.store().load("settings"), Ok(Some(count(8))));
+        assert_eq!(dir.store().load("settings", true), Ok(Some(count(8))));
     }
 
     #[cfg(target_os = "linux")]
@@ -1785,7 +1822,7 @@ mod tests {
     fn a_damaged_file_is_told() {
         let dir = store_fs::tests::Dir::new("told");
         std::fs::write(dir.0.join("settings.toml"), "[counter_settings").unwrap();
-        let mut app = counter_app(&dir);
+        let mut app = counter_app(&dir, false);
         let told = told(&mut app);
         let [SettingsTrouble::Damaged { kept, .. }] = &told[..] else {
             panic!("{told:?}");
@@ -1795,25 +1832,43 @@ mod tests {
         assert_eq!(app.world().resource::<CounterSettings>().count, 7);
     }
 
+    /// Read only: what the files say is loaded, and neither a save nor a damaged file touches them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_only_app_leaves_the_files_alone() {
+        let dir = store_fs::tests::Dir::new("read-only");
+        let file = dir.0.join("settings.toml");
+        for text in ["[counter_settings]\ncount = 3\n", "[counter_settings"] {
+            std::fs::write(&file, text).unwrap();
+            let mut app = counter_app(&dir, true);
+            app.insert_resource(CounterSettings { count: 8 });
+            SaveSettings::Always.apply(app.world_mut());
+            SaveSettingsSync::Always.apply(app.world_mut());
+            drop(app);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+            assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+        }
+    }
+
     /// A save under way when the app ends is on the disk after it, and so is one asked for while
     /// it was: the last value wins.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_save_under_way_is_seen_through() {
         let dir = store_fs::tests::Dir::new("through");
-        let mut app = counter_app(&dir);
+        let mut app = counter_app(&dir, false);
         for n in 8..40 {
             app.insert_resource(CounterSettings { count: n });
             SaveSettings::IfChanged.apply(app.world_mut());
         }
         SaveSettingsSync::IfChanged.apply(app.world_mut());
-        assert_eq!(dir.store().load("settings"), Ok(Some(count(39))));
+        assert_eq!(dir.store().load("settings", true), Ok(Some(count(39))));
 
         SaveSettings::Always.apply(app.world_mut());
         app.insert_resource(CounterSettings { count: 40 });
         SaveSettingsSync::IfChanged.apply(app.world_mut());
         SaveSettings::Always.apply(app.world_mut());
         drop(app);
-        assert_eq!(dir.store().load("settings"), Ok(Some(count(40))));
+        assert_eq!(dir.store().load("settings", true), Ok(Some(count(40))));
     }
 }
