@@ -364,9 +364,7 @@ impl Plugin for AssetPlugin {
             embedded.register_source(&mut sources);
         }
         {
-            let watch = self
-                .watch_for_changes_override
-                .unwrap_or(false);
+            let watch = self.watch_for_changes_override.unwrap_or(false);
             match self.mode {
                 AssetMode::Unprocessed => {
                     let mut builders = app.world_mut().resource_mut::<AssetSourceBuilders>();
@@ -2749,6 +2747,43 @@ mod tests {
                 ]
             );
             Some(())
+        });
+    }
+
+    /// A tool that writes a new file beside the old one and renames it over it has changed the
+    /// asset at the name it took. A watcher says so as a rename when the new file took longer to
+    /// write than its debounce.
+    #[test]
+    fn a_file_renamed_over_an_asset_reloads_it() {
+        let (mut app, dir, source_events) = create_app_with_source_event_sender();
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        dir.insert_asset_text(
+            Path::new("abc.cool.ron"),
+            r#"(
+    text: "a",
+    dependencies: [],
+    embedded_dependencies: [],
+    sub_texts: [],
+)"#,
+        );
+        app.init_asset::<CoolText>()
+            .init_asset::<SubText>()
+            .register_asset_loader(CoolTextLoader);
+        let handle: Handle<CoolText> = asset_server.load("abc.cool.ron");
+        run_app_until(&mut app, |world| {
+            (!collect_asset_events::<CoolText>(world).is_empty()).then_some(())
+        });
+
+        source_events
+            .send_blocking(AssetSourceEvent::RenamedAsset {
+                old: PathBuf::from("abc.cool.tmp"),
+                new: PathBuf::from("abc.cool.ron"),
+            })
+            .unwrap();
+        run_app_until(&mut app, |world| {
+            collect_asset_events(world)
+                .contains(&AssetEvent::Modified { id: handle.id() })
+                .then_some(())
         });
     }
 

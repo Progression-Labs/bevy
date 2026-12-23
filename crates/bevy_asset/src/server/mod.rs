@@ -2002,6 +2002,12 @@ pub fn handle_internal_asset_events(world: &mut World) {
                 AssetSourceEvent::ModifiedAsset(path) | AssetSourceEvent::ModifiedMeta(path) => {
                     reload_path(path, &source, &infos);
                 }
+                // A new file put in an asset's place, as a tool that writes beside it does.
+                AssetSourceEvent::RenamedAsset { old, new } => {
+                    reload_parent_folders(&old, &source, &mut infos);
+                    reload_parent_folders(&new, &source, &mut infos);
+                    reload_path(new, &source, &infos);
+                }
                 AssetSourceEvent::RenamedFolder { old, new } => {
                     reload_parent_folders(&old, &source, &mut infos);
                     reload_parent_folders(&new, &source, &mut infos);
