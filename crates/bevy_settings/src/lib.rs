@@ -22,14 +22,16 @@ use std::collections::HashMap;
 
 use bevy_app::{App, Plugin, PostUpdate};
 use bevy_ecs::{
-    change_detection::Tick,
+    change_detection::{Mut, Tick},
+    message::{Message, MessageWriter},
     reflect::{AppTypeRegistry, ReflectComponent, ReflectResource},
     resource::Resource,
+    schedule::IntoScheduleConfigs,
     system::{Command, Commands, Res, ResMut},
     world::World,
 };
 pub use bevy_ecs_macros::SettingsGroup;
-use bevy_log::{debug, warn};
+use bevy_log::{debug, error, warn};
 use bevy_reflect::{
     enums::DynamicEnum,
     prelude::ReflectDefault,
@@ -44,6 +46,7 @@ mod store_fs;
 #[cfg(target_arch = "wasm32")]
 mod store_wasm;
 
+use bevy_tasks::{block_on, IoTaskPool, Task};
 use bevy_time::{Real, Time, Timer, TimerMode};
 use serde::de::DeserializeSeed;
 #[cfg(not(target_arch = "wasm32"))]
@@ -125,9 +128,11 @@ use store_wasm::SettingsStore;
 /// ``MacOS``) there may be no opportunity to intercept the app exit event, so the most reliable
 /// approach is to use both techniques: deferred save and save-on-exit.
 ///
-/// Saving is crash-resistant: if the app crashes in the middle of a save, the settings file
-/// will not be corrupted (it writes to a temporary file first, then uses atomic operations to
-/// replace the previous file).
+/// Saving is crash-resistant: if the app crashes in the middle of a save, the power goes or the
+/// disk is full, the settings file will not be corrupted (it writes to a temporary file first,
+/// waits until the disk has it, then uses atomic operations to replace the previous file). A save
+/// that failed is tried again. A file that cannot be read is kept under another name before
+/// anything is saved in its place. Both are told to the app as [`SettingsTrouble`].
 pub struct SettingsPlugin {
     /// The unique name of the application.
     pub app_name: String,
@@ -155,13 +160,14 @@ impl Plugin for SettingsPlugin {
         let app_types = app_types.clone();
         let types = app_types.read();
 
+        app.add_message::<SettingsTrouble>();
         let world = app.world_mut();
-        let file_index = build_settings_registry(&app_name, &types, last_save);
+        let mut file_index = build_settings_registry(&app_name, &types, last_save);
 
         // Now load each of the toml files we discovered, and apply their properties to
         // the resources in the world.
-        for (filename, manifest) in file_index.files.iter() {
-            load_settings_file(world, &app_name, filename, manifest, &types);
+        for (filename, manifest) in file_index.files.iter_mut() {
+            load_settings_file(world, &file_index.store, filename, manifest, &types);
         }
 
         // Cache the index so that we don't have to do it again when saving (and also makes
@@ -169,8 +175,41 @@ impl Plugin for SettingsPlugin {
         drop(types);
         world.insert_resource::<SettingsFileRegistry>(file_index);
 
-        app.add_systems(PostUpdate, handle_delayed_save);
+        app.add_systems(PostUpdate, (finish_saves, handle_delayed_save).chain());
     }
+}
+
+/// Something went wrong with a settings file, and the user may want to know. Each is also logged.
+#[derive(Message, Clone, Debug, PartialEq, Eq)]
+pub enum SettingsTrouble {
+    /// The file could not be read, so its settings are at their defaults. Written as the app is
+    /// built, so a reader that runs from the first frame on sees it.
+    Damaged {
+        /// Where the file is.
+        file: String,
+        /// Why it could not be read.
+        why: String,
+        /// Where it is kept now. `None` if it could not be moved: it stays where it was, and
+        /// nothing is saved over it.
+        kept: Option<String>,
+    },
+    /// The file could not be saved; what was saved last is still there. It is tried again until it
+    /// can be, and this is written once until then.
+    NotSaved {
+        /// Where the file is.
+        file: String,
+        /// Why it could not be saved.
+        why: String,
+    },
+}
+
+/// A settings file that could not be read.
+#[derive(Debug, PartialEq)]
+struct Damaged {
+    /// Why not.
+    why: String,
+    /// Where it was moved to, if it could be.
+    kept: Option<String>,
 }
 
 /// Trait which identifies a type as corresponding to a section with a settings file.
@@ -255,21 +294,67 @@ impl<T: SettingsGroup + FromReflect + TypePath> CreateTypeData<T> for ReflectSet
 struct SettingsFileManifest {
     last_save: Tick,
     resource_types: Vec<TypeId>,
+    /// The save under way in another thread. No other of this file starts before it is done.
+    writing: Writing,
+    /// The last save failed: what it held is still to be saved.
+    unsaved: bool,
+    /// The file could be neither read nor moved aside: nothing is saved over it.
+    held: bool,
 }
+
+/// A save under way, seen through to its end if the app ends first.
+#[derive(Default)]
+struct Writing(Option<Task<Result<(), String>>>);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            let _ = block_on(task);
+        }
+    }
+}
+
+impl SettingsFileManifest {
+    /// A save of this file, at `file`, came to its end: what there is to tell.
+    fn saved(&mut self, file: String, done: Result<(), String>) -> Option<SettingsTrouble> {
+        let failed_before = core::mem::replace(&mut self.unsaved, done.is_err());
+        let why = done.err()?;
+        if failed_before {
+            return None;
+        }
+        error!("{file} could not be saved ({why}); it is as it was, and will be tried again");
+        Some(SettingsTrouble::NotSaved { file, why })
+    }
+}
+
+/// How long until a save that failed is tried again.
+const TRY_AGAIN: Duration = Duration::from_secs(10);
+
+/// How long until a save that found the last one still being written is tried again.
+const STILL_WRITING: Duration = Duration::from_millis(100);
 
 /// Records the game tick when settings were last loaded or saved. This is used to determine
 /// which settings files have changed and need to be saved. Also tracks which settings files
 /// are associated with which resource types.
 #[derive(Resource)]
 struct SettingsFileRegistry {
-    /// App name (from plugin)
-    app_name: String,
+    /// Where the files are.
+    store: SettingsStore,
 
     /// List of known settings files, determined by scanning reflection registry.
     files: HashMap<&'static str, SettingsFileManifest>,
 
     /// Timer used for batched saving.
     save_timer: Timer,
+}
+
+impl SettingsFileRegistry {
+    /// Save what has changed after `delay`, counted from now.
+    fn save_in(&mut self, delay: Duration) {
+        self.save_timer.set_duration(delay);
+        self.save_timer.reset();
+        self.save_timer.unpause();
+    }
 }
 
 /// A Command which saves settings to disk. This blocks the command queue until saving
@@ -329,40 +414,74 @@ impl Command for SaveSettingsDeferred {
             return;
         };
 
-        registry.save_timer.set_duration(self.0);
-        registry.save_timer.reset();
-        registry.save_timer.unpause();
+        registry.save_in(self.0);
     }
 }
 
 fn save_settings(world: &mut World, use_async: bool, force: bool) {
-    let this_run = world.change_tick();
-    let Some(registry) = world.get_resource::<SettingsFileRegistry>() else {
-        warn!("Settings registry not found - did you forget to install the SettingsPlugin?");
-        return;
-    };
+    // Browser storage has no other thread to be written from.
+    let use_async = use_async && cfg!(not(target_arch = "wasm32"));
+    // What changes from here on is newer than this save, within the same system too.
+    let this_run = world.increment_change_tick();
     let Some(app_types) = world.get_resource::<AppTypeRegistry>() else {
         return;
     };
     let app_types = app_types.clone();
     let types = app_types.read();
 
-    for (filename, manifest) in registry.files.iter() {
-        if force || has_settings_changed(world, manifest) {
+    let found = world.try_resource_scope(|world, mut registry: Mut<SettingsFileRegistry>| {
+        let registry = &mut *registry;
+        let mut trouble = Vec::new();
+        let mut still_writing = false;
+        for (filename, manifest) in registry.files.iter_mut() {
+            if let Some(task) = &manifest.writing.0 {
+                if use_async && !task.is_finished() {
+                    still_writing = true;
+                    continue;
+                }
+                let done = block_on(manifest.writing.0.take().unwrap());
+                trouble.extend(manifest.saved(registry.store.location(filename), done));
+            }
+            let wanted = force || manifest.unsaved || has_settings_changed(world, manifest);
+            if manifest.held || !wanted {
+                continue;
+            }
             let table = resources_to_toml(world, &types, manifest);
-            let store = SettingsStore::new(&registry.app_name);
+            manifest.last_save = this_run;
             if use_async {
-                store.save_async(filename, table);
+                let (store, filename) = (registry.store.clone(), *filename);
+                manifest.writing.0 =
+                    Some(IoTaskPool::get().spawn(async move { store.save(filename, &table) }));
             } else {
-                store.save(filename, table);
+                let done = registry.store.save(filename, &table);
+                trouble.extend(manifest.saved(registry.store.location(filename), done));
             }
         }
+        if still_writing {
+            registry.save_in(STILL_WRITING);
+        }
+        world.write_message_batch(trouble);
+    });
+    if found.is_none() {
+        warn!("Settings registry not found - did you forget to install the SettingsPlugin?");
     }
+}
 
-    // Update timestamps
-    let mut registry = world.get_resource_mut::<SettingsFileRegistry>().unwrap();
-    for manifest in registry.files.values_mut() {
-        manifest.last_save = this_run;
+/// Hears from the saves that were made in another thread, and has those that failed tried again.
+fn finish_saves(
+    mut settings: ResMut<SettingsFileRegistry>,
+    mut trouble: MessageWriter<SettingsTrouble>,
+) {
+    let settings = &mut *settings;
+    for (filename, manifest) in settings.files.iter_mut() {
+        if let Some(task) = manifest.writing.0.take_if(|task| task.is_finished()) {
+            let file = settings.store.location(filename);
+            trouble.write_batch(manifest.saved(file, block_on(task)));
+        }
+    }
+    let waiting = !settings.save_timer.is_paused() && !settings.save_timer.is_finished();
+    if !waiting && settings.files.values().any(|manifest| manifest.unsaved) {
+        settings.save_in(TRY_AGAIN);
     }
 }
 
@@ -498,7 +617,7 @@ fn build_settings_registry(
     // Build an index that remembers all of the resource types that are to be saved to
     // each individual settings file.
     let mut file_index = SettingsFileRegistry {
-        app_name: app_name.to_string(),
+        store: SettingsStore::new(app_name),
         files: HashMap::new(),
         save_timer: Timer::new(Duration::from_secs(1), TimerMode::Once),
     };
@@ -525,13 +644,7 @@ fn build_settings_registry(
 
         // If no filename is specified, use "settings"
         let filename = reflect_group.settings_source.unwrap_or("settings");
-        let pending_file = file_index
-            .files
-            .entry(filename)
-            .or_insert(SettingsFileManifest {
-                last_save,
-                resource_types: Vec::new(),
-            });
+        let pending_file = file_index.files.entry(filename).or_default();
         pending_file.last_save = last_save;
         pending_file.resource_types.push(ty.type_id());
     }
@@ -545,19 +658,35 @@ fn build_settings_registry(
 /// Loads a single settings file and applies its values to the world's resources.
 fn load_settings_file(
     world: &mut World,
-    app_name: &str,
+    store: &SettingsStore,
     filename: &str,
-    manifest: &SettingsFileManifest,
+    manifest: &mut SettingsFileManifest,
     types: &TypeRegistry,
 ) {
     // Load the TOML file
-    let store = SettingsStore::new(app_name);
-    let toml = store.load(filename);
     let file = store.location(filename);
-    if toml.is_none() {
-        // A fresh install has none yet: every setting starts at its default.
-        debug!("{file} not found: its settings start at their defaults");
-    }
+    let toml = match store.load(filename) {
+        Ok(Some(toml)) => Some(toml),
+        Ok(None) => {
+            // A fresh install has none yet: every setting starts at its default.
+            debug!("{file} not found: its settings start at their defaults");
+            None
+        }
+        Err(Damaged { why, kept }) => {
+            manifest.held = kept.is_none();
+            let now = match &kept {
+                Some(kept) => format!("kept as {kept}"),
+                None => "left there, and not saved to".to_string(),
+            };
+            error!("{file} could not be read: {now}. Its settings start at their defaults. {why}");
+            world.write_message(SettingsTrouble::Damaged {
+                file: file.clone(),
+                why,
+                kept,
+            });
+            None
+        }
+    };
 
     for Unread { field, why } in apply_settings_to_world(world, toml.as_ref(), manifest, types) {
         warn!(
@@ -938,7 +1067,6 @@ mod tests {
 
         let registry = build_settings_registry("test_app", &types, Tick::new(0));
 
-        assert_eq!(registry.app_name, "test_app");
         assert_eq!(registry.files.len(), 1);
         assert!(registry.files.contains_key("settings"));
 
@@ -953,7 +1081,6 @@ mod tests {
 
         let registry = build_settings_registry("test_app", &types, Tick::new(0));
 
-        assert_eq!(registry.app_name, "test_app");
         assert_eq!(registry.files.len(), 1);
         assert!(registry.files.contains_key("settings"));
 
@@ -1019,6 +1146,7 @@ mod tests {
                 TypeId::of::<ExtraCounterSettings>(),
                 TypeId::of::<CounterRefreshRateSettings>(),
             ],
+            ..Default::default()
         };
 
         let table = resources_to_toml(&world, &types, &manifest);
@@ -1194,6 +1322,7 @@ mod tests {
                 TypeId::of::<EnumSingleNewTypeVariant>(),
                 TypeId::of::<EnumMultiNewTypeVariant>(),
             ],
+            ..Default::default()
         };
 
         // Serialize to TOML
@@ -1283,6 +1412,7 @@ mod tests {
                 TypeId::of::<CounterSettings>(),
                 TypeId::of::<CounterRefreshRateSettings>(),
             ],
+            ..Default::default()
         };
 
         // Serialize
@@ -1331,6 +1461,7 @@ mod tests {
                 TypeId::of::<ExtraCounterSettings>(),
                 TypeId::of::<CounterRefreshRateSettings>(),
             ],
+            ..Default::default()
         };
 
         // Apply the partial TOML
@@ -1379,6 +1510,7 @@ mod tests {
                 TypeId::of::<ExtraCounterSettings>(),
                 TypeId::of::<CounterRefreshRateSettings>(),
             ],
+            ..Default::default()
         };
 
         let unread = apply_settings_to_world(&mut world, Some(&table), &manifest, &types);
@@ -1412,6 +1544,7 @@ mod tests {
                 TypeId::of::<CounterRefreshRateSettings>(),
                 TypeId::of::<PairSettings>(),
             ],
+            ..Default::default()
         }
     }
 
@@ -1489,6 +1622,7 @@ mod tests {
         let manifest = SettingsFileManifest {
             last_save: Tick::new(0),
             resource_types: vec![TypeId::of::<CounterSettings>()],
+            ..Default::default()
         };
 
         let unread = apply_settings_to_world(&mut world, Some(&table), &manifest, &types);
@@ -1509,7 +1643,7 @@ mod tests {
 
         // SettingsFileRegistry with a delayed save timer
         world.insert_resource(SettingsFileRegistry {
-            app_name: "test_app".to_string(),
+            store: SettingsStore::new("test_app"),
             files: HashMap::new(),
             save_timer: {
                 let mut timer = Timer::new(Duration::from_millis(500), TimerMode::Once);
@@ -1542,6 +1676,7 @@ mod tests {
         let manifest = SettingsFileManifest {
             last_save: Tick::new(0),
             resource_types: vec![TypeId::of::<OptionalSettings>()],
+            ..Default::default()
         };
 
         world.insert_resource(OptionalSettings { value: None });
@@ -1552,5 +1687,133 @@ mod tests {
 
         let settings = other_world.get_resource::<OptionalSettings>().unwrap();
         assert_eq!(settings.value, None);
+    }
+
+    /// An app whose counter is saved in `dir`, after its first frame.
+    #[cfg(target_os = "linux")]
+    fn counter_app(dir: &store_fs::tests::Dir) -> App {
+        let mut app = App::new();
+        app.add_plugins(bevy_app::TaskPoolPlugin::default());
+        app.insert_resource(Time::<Real>::default());
+        app.add_message::<SettingsTrouble>();
+        app.insert_resource(CounterSettings { count: 7 });
+        app.register_type::<CounterSettings>();
+        let types = app.world().resource::<AppTypeRegistry>().clone();
+        let mut registry = build_settings_registry("test_app", &types.read(), Tick::new(0));
+        registry.store = dir.store();
+        let world = app.world_mut();
+        for (filename, manifest) in registry.files.iter_mut() {
+            load_settings_file(world, &registry.store, filename, manifest, &types.read());
+        }
+        app.insert_resource(registry);
+        app.add_systems(PostUpdate, (finish_saves, handle_delayed_save).chain());
+        app.update();
+        app
+    }
+
+    /// What the app was told since the last call.
+    #[cfg(target_os = "linux")]
+    fn told(app: &mut App) -> Vec<SettingsTrouble> {
+        app.world_mut()
+            .resource_mut::<bevy_ecs::message::Messages<SettingsTrouble>>()
+            .drain()
+            .collect()
+    }
+
+    /// A frame `secs` later, with whatever is being written then written.
+    #[cfg(target_os = "linux")]
+    fn frame(app: &mut App, secs: u64) {
+        while app
+            .world()
+            .resource::<SettingsFileRegistry>()
+            .files
+            .values()
+            .any(|m| m.writing.0.as_ref().is_some_and(|task| !task.is_finished()))
+        {
+            std::thread::yield_now();
+        }
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_secs(secs));
+        app.update();
+    }
+
+    /// A save there was no room for is told once, and made as soon as there is room again, though
+    /// nothing has changed since.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_save_that_failed_is_told_once_and_tried_again() {
+        let dir = store_fs::tests::Dir::new("again");
+        let mut app = counter_app(&dir);
+        SaveSettingsSync::Always.apply(app.world_mut());
+        assert_eq!(told(&mut app), []);
+
+        let full = || {
+            let _ = std::fs::remove_file(dir.unfinished("settings"));
+            std::os::unix::fs::symlink("/dev/full", dir.unfinished("settings")).unwrap();
+        };
+        full();
+        app.insert_resource(CounterSettings { count: 8 });
+        SaveSettings::IfChanged.apply(app.world_mut());
+        frame(&mut app, 0);
+        assert!(matches!(
+            told(&mut app)[..],
+            [SettingsTrouble::NotSaved { .. }]
+        ));
+        assert_eq!(dir.store().load("settings"), Ok(Some(count(7))));
+
+        // Still no room: tried, and not told again.
+        full();
+        frame(&mut app, TRY_AGAIN.as_secs());
+        frame(&mut app, 0);
+        assert!(std::fs::symlink_metadata(dir.unfinished("settings")).is_err());
+        assert_eq!(told(&mut app), []);
+
+        frame(&mut app, TRY_AGAIN.as_secs());
+        frame(&mut app, 0);
+        assert_eq!(dir.store().load("settings"), Ok(Some(count(8))));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn count(count: i64) -> toml::Table {
+        toml::from_str(&format!("[counter_settings]\ncount = {count}")).unwrap()
+    }
+
+    /// The app is told of a file that could not be read, and where it is now.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_damaged_file_is_told() {
+        let dir = store_fs::tests::Dir::new("told");
+        std::fs::write(dir.0.join("settings.toml"), "[counter_settings").unwrap();
+        let mut app = counter_app(&dir);
+        let told = told(&mut app);
+        let [SettingsTrouble::Damaged { kept, .. }] = &told[..] else {
+            panic!("{told:?}");
+        };
+        let bad = dir.0.join("settings.toml.bad");
+        assert_eq!(kept.as_deref(), bad.to_str());
+        assert_eq!(app.world().resource::<CounterSettings>().count, 7);
+    }
+
+    /// A save under way when the app ends is on the disk after it, and so is one asked for while
+    /// it was: the last value wins.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_save_under_way_is_seen_through() {
+        let dir = store_fs::tests::Dir::new("through");
+        let mut app = counter_app(&dir);
+        for n in 8..40 {
+            app.insert_resource(CounterSettings { count: n });
+            SaveSettings::IfChanged.apply(app.world_mut());
+        }
+        SaveSettingsSync::IfChanged.apply(app.world_mut());
+        assert_eq!(dir.store().load("settings"), Ok(Some(count(39))));
+
+        SaveSettings::Always.apply(app.world_mut());
+        app.insert_resource(CounterSettings { count: 40 });
+        SaveSettingsSync::IfChanged.apply(app.world_mut());
+        SaveSettings::Always.apply(app.world_mut());
+        drop(app);
+        assert_eq!(dir.store().load("settings"), Ok(Some(count(40))));
     }
 }

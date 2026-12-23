@@ -1,8 +1,8 @@
-use bevy_log::error;
-use bevy_tasks::IoTaskPool;
-use web_sys::window;
+use crate::Damaged;
+use web_sys::{window, Storage};
 
 /// Persistent storage which uses browser local storage.
+#[derive(Clone)]
 pub(crate) struct SettingsStore {
     app_name: String,
 }
@@ -29,67 +29,52 @@ impl SettingsStore {
         format!("local storage `{}`", self.storage_key(filename))
     }
 
-    /// Save a [`toml::Table`] to browser storage, synchronously.
+    /// Save a [`toml::Table`] to browser storage. The item is either replaced whole or, when
+    /// this returns why it could not be, left as it was.
     ///
     /// # Arguments
     /// * `filename` - the name of the file to be saved
     /// * `contents` - the contents of the file
-    pub(crate) fn save(&self, filename: &str, contents: toml::Table) {
-        if let Ok(Some(storage)) = window().unwrap().local_storage() {
-            let toml_str = contents.to_string();
-            storage
-                .set_item(self.storage_key(filename).as_str(), &toml_str)
-                .unwrap();
-        }
-    }
-
-    /// Save the content of a [`toml::Table`] to local storage, in another thread.
-    ///
-    /// # Arguments
-    /// * `filename` - the name of the file to be saved
-    /// * `contents` - the contents of the file
-    pub(crate) fn save_async(&self, filename: &str, contents: toml::Table) {
-        IoTaskPool::get().scope(|scope| {
-            scope.spawn(async {
-                if let Ok(Some(storage)) = window().unwrap().local_storage() {
-                    let toml_str = contents.to_string();
-                    storage
-                        .set_item(self.storage_key(filename).as_str(), &toml_str)
-                        .unwrap();
-                }
-            });
-        });
+    pub(crate) fn save(&self, filename: &str, contents: &toml::Table) -> Result<(), String> {
+        let Some(storage) = storage() else {
+            return Ok(());
+        };
+        storage
+            .set_item(&self.storage_key(filename), &contents.to_string())
+            .map_err(|e| format!("{e:?}"))
     }
 
     /// Deserialize a [`toml::Table`]. If the file does not exist, `None` will
-    /// be returned.
+    /// be returned. One which cannot be read is copied aside, so that no save replaces it.
     ///
     /// # Arguments
     /// * `filename` - The name of the settings file, without the file extension.
-    pub(crate) fn load(&self, filename: &str) -> Option<toml::Table> {
-        if let Ok(Some(storage)) = window().unwrap().local_storage() {
-            let storage_key = self.storage_key(filename);
-            let Ok(Some(toml_str)) = storage.get_item(&storage_key) else {
-                return None;
-            };
-
-            let table_value = match toml::from_str::<toml::Value>(&toml_str) {
-                Ok(table_value) => table_value,
-                Err(e) => {
-                    error!("Error parsing settings file: {}", e);
-                    return None;
-                }
-            };
-
-            match table_value {
-                toml::Value::Table(table) => Some(table),
-                _ => {
-                    error!("Settings file must be a table");
-                    None
-                }
+    pub(crate) fn load(&self, filename: &str) -> Result<Option<toml::Table>, Damaged> {
+        let key = self.storage_key(filename);
+        let Some((storage, text)) =
+            storage().and_then(|s| s.get_item(&key).ok().flatten().map(|text| (s, text)))
+        else {
+            return Ok(None);
+        };
+        toml::from_str(&text).map(Some).map_err(|e| {
+            let free = (1..)
+                .map(|n| match n {
+                    1 => format!("{key}.bad"),
+                    n => format!("{key}.bad{n}"),
+                })
+                .find(|kept| !matches!(storage.get_item(kept), Ok(Some(_))))
+                .expect("the names do not run out");
+            Damaged {
+                why: e.to_string(),
+                kept: storage
+                    .set_item(&free, &text)
+                    .is_ok()
+                    .then(|| format!("local storage `{free}`")),
             }
-        } else {
-            None
-        }
+        })
     }
+}
+
+fn storage() -> Option<Storage> {
+    window()?.local_storage().ok()?
 }
