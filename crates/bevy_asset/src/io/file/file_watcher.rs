@@ -266,7 +266,9 @@ impl FilesystemEventHandler for FileEventHandler {
     fn handle(&mut self, _absolute_paths: &[PathBuf], event: AssetSourceEvent) {
         if self.last_event.as_ref() != Some(&event) {
             self.last_event = Some(event.clone());
-            self.sender.send_blocking(event).unwrap();
+            // Refused once the app has ended, which it can a moment before its watcher does:
+            // nobody is left to tell.
+            let _ = self.sender.send_blocking(event);
         }
     }
 }
@@ -279,4 +281,22 @@ pub(crate) trait FilesystemEventHandler: Send + Sync + 'static {
     fn get_path(&self, absolute_path: &Path) -> Option<(PathBuf, bool)>;
     /// Handle the given event
     fn handle(&mut self, absolute_paths: &[PathBuf], event: AssetSourceEvent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file saved as the app ends: its server is gone and the watcher's thread is not yet.
+    #[test]
+    fn an_event_after_the_app_ended_is_dropped() {
+        let (sender, receiver) = async_channel::unbounded();
+        let mut handler = FileEventHandler {
+            root: PathBuf::from("/assets"),
+            sender,
+            last_event: None,
+        };
+        drop(receiver);
+        handler.handle(&[], AssetSourceEvent::ModifiedAsset("a.ron".into()));
+    }
 }
