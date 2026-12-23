@@ -91,7 +91,9 @@ impl FilesystemEventHandler for EmbeddedEventHandler {
                 }
             }
             self.last_event = Some(event.clone());
-            self.sender.send_blocking(event).unwrap();
+            // Refused once the app has ended, which it can a moment before its watcher does:
+            // nobody is left to tell.
+            let _ = self.sender.send_blocking(event);
         }
     }
 }

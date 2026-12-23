@@ -239,12 +239,10 @@ pub struct AssetPlugin {
     pub file_path: String,
     /// The default file path to use (relative to the project root) for processed assets.
     pub processed_file_path: String,
-    /// If set, will override the default "watch for changes" setting. By default "watch for changes" will be `false` unless
-    /// the `watch` cargo feature is set. `watch` can be enabled manually, or it will be automatically enabled if a specific watcher
-    /// like `file_watcher` is enabled.
-    ///
-    /// Most use cases should leave this set to [`None`] and enable a specific watcher feature such as `file_watcher` to enable
-    /// watching for dev-scenarios.
+    /// Whether the app watches its asset sources and reloads what changes: `false` unless this is
+    /// `Some(true)`. A watcher has to be compiled in for it to see anything (the `file_watcher`
+    /// cargo feature, which enables `watch`), and compiling one in starts none: a program is built
+    /// once and watches only when it is asked to.
     pub watch_for_changes_override: Option<bool>,
     /// If set, will override the default "use asset processor" setting. By default "use asset
     /// processor" will be `false` unless the `asset_processor` cargo feature is set.
@@ -368,7 +366,7 @@ impl Plugin for AssetPlugin {
         {
             let watch = self
                 .watch_for_changes_override
-                .unwrap_or(cfg!(feature = "watch"));
+                .unwrap_or(false);
             match self.mode {
                 AssetMode::Unprocessed => {
                     let mut builders = app.world_mut().resource_mut::<AssetSourceBuilders>();
@@ -2676,6 +2674,23 @@ mod tests {
             .resource_mut::<Messages<AssetLoadFailedEvent<A>>>()
             .drain()
             .collect()
+    }
+
+    /// Compiling a watcher in starts none: the app asks.
+    #[test]
+    fn nothing_is_watched_unless_asked() {
+        for (asked, watches) in [(None, false), (Some(false), false), (Some(true), true)] {
+            let mut app = App::new();
+            app.add_plugins((
+                TaskPoolPlugin::default(),
+                AssetPlugin {
+                    watch_for_changes_override: asked,
+                    ..Default::default()
+                },
+            ));
+            let server = app.world().resource::<AssetServer>();
+            assert_eq!(server.watching_for_changes(), watches, "{asked:?}");
+        }
     }
 
     #[test]
