@@ -1,5 +1,5 @@
 use crate::{Ready, ResolveContext, ResolveSceneError, Scene, SceneList, ScenePatch};
-use alloc::{borrow::Cow, rc::Rc};
+use alloc::{borrow::Cow, rc::Rc, sync::Arc};
 use bevy_asset::{AssetId, AssetPath, AssetServer, Assets, Handle, UntypedAssetId};
 use bevy_ecs::{
     bundle::{Bundle, BundleScratch, BundleWriter},
@@ -18,6 +18,7 @@ use bevy_platform::collections::HashSet;
 use bevy_reflect::{PartialReflect, ReflectFromPtr, ReflectFromReflect, TypeRegistry};
 use bevy_utils::{TypeIdHashMap, TypeIdIndexMap};
 use core::any::{Any, TypeId};
+use std::time::Instant;
 use thiserror::Error;
 use tracing::error;
 
@@ -104,11 +105,7 @@ impl ResolvedSceneRoot {
     ) -> Result<(), ApplySceneError> {
         let root = entity.id();
         let result = self.apply_inner(entity, bundle_scratch, Some(&mut *spawned));
-        // A related scene whose `#Name` resolves to the root would otherwise schedule the instance
-        // entity itself for despawn on the next reload.
-        spawned.retain(|spawned| *spawned != root);
-        spawned.sort_unstable();
-        spawned.dedup();
+        recorded(spawned, root);
         result
     }
 
@@ -122,11 +119,12 @@ impl ResolvedSceneRoot {
         // section. References produced from a scene asset are identical for every spawn of that
         // asset, so a shared map would alias entities across spawns.
         let mut entity_references = SceneEntityReferences::default();
-        let mut context = TemplateContext::new(entity, &mut entity_references);
-
-        let result = self
-            .scene
-            .apply(&mut context, bundle_scratch, recorder.as_deref_mut());
+        let result = self.scene.apply(
+            entity,
+            &mut entity_references,
+            bundle_scratch,
+            recorder.as_deref_mut(),
+        );
 
         // Union the reference map into the record: a forward `#Name` used only as a component
         // value materializes an entity through `SceneEntityReferences::get` that `apply_related`
@@ -136,12 +134,7 @@ impl ResolvedSceneRoot {
         if let Some(recorder) = recorder {
             recorder.extend(entity_references.iter());
         }
-        if !bundle_scratch.is_empty() {
-            // SAFETY: Components comes from the same world as the `context` passed in to self.scene.apply above
-            unsafe {
-                bundle_scratch.manual_drop(entity.world().components());
-            }
-        }
+        drop_unwritten(bundle_scratch, entity.world());
         result
     }
 }
@@ -204,7 +197,8 @@ impl ResolvedSceneListRoot {
             func(&mut entity);
             entities.push(entity.id());
             let result = scene.apply(
-                &mut TemplateContext::new(&mut entity, &mut entity_references),
+                &mut entity,
+                &mut entity_references,
                 &mut bundle_scratch,
                 // Scene-list hot reload is out of scope: a scene list spawns N roots with no
                 // owning instance entity to key re-application off.
@@ -246,7 +240,9 @@ pub struct ResolvedScene {
     ///
     /// [`Children`]: bevy_ecs::hierarchy::Children
     // PERF: special casing Children might make sense here to avoid hashing
-    related: TypeIdIndexMap<RelatedResolvedScenes>,
+    ///
+    /// Shared, not copied, by an application that spawns them over several frames ([`Application`]).
+    related: TypeIdIndexMap<Arc<RelatedResolvedScenes>>,
     /// The cached [`ScenePatch`] to apply _first_ before applying this [`ResolvedScene`].
     cached: Option<CachedSceneInfo>,
     /// A [`TypeId`] to `templates` index mapping. If a [`Template`] is intended to be shared / patched across scenes, it should be registered
@@ -257,7 +253,7 @@ pub struct ResolvedScene {
     pub entity_references: Vec<SceneEntityReference>,
     /// The patches this scene makes to descendants of its cached scene, which apply when the
     /// cached scene's related entities are spawned.
-    descendant_patches: Vec<DescendantPatch>,
+    descendant_patches: Arc<Vec<DescendantPatch>>,
 }
 
 /// A patch an inheriting [`ResolvedScene`] makes to one of the entities its cached scene spawns
@@ -288,39 +284,56 @@ impl core::fmt::Debug for ResolvedScene {
 }
 
 impl ResolvedScene {
-    /// Applies this scene to the given [`TemplateContext`] (which holds an already-spawned [`EntityWorldMut`]).
+    /// Applies this scene to the given already-spawned entity.
     ///
-    /// This will apply all of the [`Template`]s in this [`ResolvedScene`] to the entity in the [`TemplateContext`]. It will also
+    /// This will apply all of the [`Template`]s in this [`ResolvedScene`] to the entity. It will also
     /// spawn all of this [`ResolvedScene`]'s related entities.
     ///
     /// If this [`ResolvedScene`] includes a cached scene, that scene will be applied _first_.
     fn apply(
         &self,
-        context: &mut TemplateContext,
+        entity: &mut EntityWorldMut,
+        entity_references: &mut SceneEntityReferences,
         bundle_scratch: &mut BundleScratch,
-        recorder: Option<&mut Vec<Entity>>,
+        mut recorder: Option<&mut Vec<Entity>>,
     ) -> Result<(), ApplySceneError> {
-        self.apply_with(context, bundle_scratch, &[], |_, _| {}, recorder)
+        let mut steps = Steps::default();
+        self.apply_entity(
+            &mut TemplateContext::new(entity, entity_references),
+            bundle_scratch,
+            &[],
+            None,
+            |_, _| {},
+            &mut steps,
+        )?;
+        entity.world_scope(|world| {
+            while steps
+                .step(world, entity_references, bundle_scratch, &mut recorder)?
+                .is_some()
+            {}
+            Ok(())
+        })
     }
 
-    /// Applies this scene to the given [`TemplateContext`] (which holds an already-spawned [`EntityWorldMut`]).
+    /// Applies this scene's [`Template`]s (and its cached scene's) to the entity the given
+    /// [`TemplateContext`] holds, and to that entity alone: what is left to do below it, its
+    /// related entities and then its [`Ready`], goes on top of `steps`.
     ///
-    /// This will apply all of the [`Template`]s in this [`ResolvedScene`] to the entity in the [`TemplateContext`]. It will also
-    /// spawn all of this [`ResolvedScene`]'s related entities.
-    ///
-    /// If this [`ResolvedScene`] includes a cached scene, that scene will be applied _first_.
+    /// `active` are the descendant patches in effect at the entity, `trail` what the entity is
+    /// related to, for errors.
     ///
     /// This will call `writer_ops` right before calling [`BundleWriter::write`]. This will pass in the `context` value,
     /// which is the same context used to write all of the scene components to the [`BundleWriter`]. This ensures that
     /// writing to [`BundleWriter`] with the [`TemplateContext`] is safe (although those functions, if they are called, are still
     /// unsafe functions / the caller should verify they are using the passed in `context`).
-    fn apply_with(
+    fn apply_entity(
         &self,
         context: &mut TemplateContext,
         bundle_scratch: &mut BundleScratch,
-        active: &[&DescendantPatch],
+        active: &[PatchRef],
+        trail: Option<Arc<Trail>>,
         writer_ops: impl FnOnce(&mut TemplateContext, &mut BundleWriter),
-        mut recorder: Option<&mut Vec<Entity>>,
+        steps: &mut Steps,
     ) -> Result<(), ApplySceneError> {
         let mut bundle_writer = bundle_scratch.writer();
         for entity_reference in self.entity_references.iter().copied() {
@@ -354,7 +367,7 @@ impl ResolvedScene {
             ([], _) | (_, None) => Vec::new(),
             (active, Some(name)) => active
                 .iter()
-                .copied()
+                .map(PatchRef::get)
                 .filter(|patch| patch.name == *name)
                 .collect(),
         };
@@ -412,35 +425,27 @@ impl ResolvedScene {
             (writer_ops)(context, &mut bundle_writer);
 
             bundle_writer.write(context.entity);
-
-            let below = descendant_patches_below(active, &matched);
-            if let Some((_, resolved_cached)) = &resolved_cached {
-                // This scene's own descendant patches reach only what its cached scene spawns.
-                let inherited = if self.descendant_patches.is_empty() {
-                    Cow::Borrowed(&*below)
-                } else {
-                    Cow::Owned(
-                        below
-                            .iter()
-                            .copied()
-                            .chain(&self.descendant_patches)
-                            .collect(),
-                    )
-                };
-                resolved_cached.scene.apply_related(
-                    context,
-                    bundle_scratch,
-                    &inherited,
-                    recorder.as_deref_mut(),
-                )?;
-            }
-            self.apply_related(context, bundle_scratch, &below, recorder)?;
         }
 
-        let entity = context.entity.id();
-        context.entity.world_scope(|world| {
-            world.trigger(Ready { entity });
-        });
+        // What is left below this entity, last first: its scene's related entities come after its
+        // cached scene's, and it is ready once they all are.
+        let target = context.entity.id();
+        let below = PatchRef::below(active, &matched);
+        steps.0.push(Step::Ready(target));
+        steps.relate(self, target, &below, &trail);
+        if let Some((_, resolved_cached)) = &resolved_cached {
+            // This scene's own descendant patches reach only what its cached scene spawns.
+            let inherited = if self.descendant_patches.is_empty() {
+                below
+            } else {
+                below
+                    .iter()
+                    .cloned()
+                    .chain(PatchRef::all(&self.descendant_patches))
+                    .collect()
+            };
+            steps.relate(&resolved_cached.scene, target, &inherited, &trail);
+        }
 
         Ok(())
     }
@@ -473,70 +478,6 @@ impl ResolvedScene {
                 .apply(context)
                 .map_err(ApplySceneError::TemplateBuildError)?;
         }
-        Ok(())
-    }
-
-    fn apply_related(
-        &self,
-        context: &mut TemplateContext,
-        bundle_scratch: &mut BundleScratch,
-        active: &[&DescendantPatch],
-        mut recorder: Option<&mut Vec<Entity>>,
-    ) -> Result<(), ApplySceneError> {
-        for related_resolved_scenes in self.related.values() {
-            let target = context.entity.id();
-            let TemplateContext {
-                entity,
-                entity_references,
-            } = context;
-            let recorder = &mut recorder;
-            entity.world_scope(|world| -> Result<(), ApplySceneError> {
-                for (index, scene) in related_resolved_scenes.scenes.iter().enumerate() {
-                    let mut entity =
-                        if let Some(entity_reference) = scene.entity_references.first().copied() {
-                            let entity = entity_references.get(entity_reference, world);
-                            world.entity_mut(entity)
-                        } else {
-                            world.spawn_empty()
-                        };
-
-                    // A related entity is scene-owned however it was obtained: either it was
-                    // spawned right here, or it was materialized earlier in this same apply by a
-                    // forward `#Name` reference.
-                    if let Some(spawned) = recorder.as_deref_mut() {
-                        spawned.push(entity.id());
-                    }
-
-                    scene
-                        .apply_with(
-                            &mut TemplateContext::new(&mut entity, entity_references),
-                            bundle_scratch,
-                            active,
-                            |context, bundle_writer| {
-                                // SAFETY: `context` is used to write all previous `bundle_writer` components
-                                // and is also used to write this relationship component
-                                unsafe {
-                                    (related_resolved_scenes.insert_relationship)(
-                                        bundle_writer,
-                                        // SAFETY: World is only used for component registration, which does not affect
-                                        // the entity location
-                                        &mut context.entity.world_mut().components_registrator(),
-                                        target,
-                                    );
-                                }
-                            },
-                            recorder.as_deref_mut(),
-                        )
-                        .map_err(|e| ApplySceneError::RelatedSceneError {
-                            relationship_type_name: related_resolved_scenes.relationship_name,
-                            index,
-                            error: Box::new(e),
-                        })?;
-                }
-                Ok(())
-            })?;
-        }
-
         Ok(())
     }
 
@@ -706,9 +647,11 @@ impl ResolvedScene {
     pub fn get_or_insert_related_resolved_scenes<R: Relationship>(
         &mut self,
     ) -> &mut RelatedResolvedScenes {
-        self.related
-            .entry(TypeId::of::<R>())
-            .or_insert_with(RelatedResolvedScenes::new::<R>)
+        resolving(
+            self.related
+                .entry(TypeId::of::<R>())
+                .or_insert_with(|| Arc::new(RelatedResolvedScenes::new::<R>())),
+        )
     }
 
     /// The type-erased counterpart of [`ResolvedScene::get_or_insert_related_resolved_scenes`],
@@ -726,21 +669,23 @@ impl ResolvedScene {
         &mut self,
         data: &ReflectRelationshipTarget,
     ) -> &mut RelatedResolvedScenes {
-        self.related
-            .entry(data.relationship_type_id)
-            .or_insert_with(|| {
-                RelatedResolvedScenes::new_erased(
-                    data.insert_relationship,
-                    data.insert_relationship_target,
-                    data.relationship_name,
-                )
-            })
+        resolving(
+            self.related
+                .entry(data.relationship_type_id)
+                .or_insert_with(|| {
+                    Arc::new(RelatedResolvedScenes::new_erased(
+                        data.insert_relationship,
+                        data.insert_relationship_target,
+                        data.relationship_name,
+                    ))
+                }),
+        )
     }
 
     /// Adds a patch to one of the entities this scene's cached scene spawns below the root. See
     /// [`DescendantPatch`].
     pub fn push_descendant_patch(&mut self, patch: DescendantPatch) {
-        self.descendant_patches.push(patch);
+        resolving(&mut self.descendant_patches).push(patch);
     }
 
     /// The patches this scene makes to its cached scene's descendants. See [`DescendantPatch`].
@@ -782,6 +727,282 @@ impl ResolvedScene {
         }
         self.cached = Some(CachedSceneInfo { handle });
         Ok(())
+    }
+}
+
+/// What a scene still being resolved holds: nothing shares it before its application.
+fn resolving<T>(shared: &mut Arc<T>) -> &mut T {
+    Arc::get_mut(shared).expect("a scene is applied only once it is resolved")
+}
+
+/// One of a [`ResolvedScene`]'s descendant patches, held on its own.
+#[derive(Clone)]
+struct PatchRef {
+    patches: Arc<Vec<DescendantPatch>>,
+    index: usize,
+}
+
+impl PatchRef {
+    fn get(&self) -> &DescendantPatch {
+        &self.patches[self.index]
+    }
+
+    fn all(patches: &Arc<Vec<DescendantPatch>>) -> impl Iterator<Item = PatchRef> + '_ {
+        (0..patches.len()).map(|index| PatchRef {
+            patches: patches.clone(),
+            index,
+        })
+    }
+
+    /// [`descendant_patches_below`] of patches held on their own.
+    fn below(active: &[PatchRef], matched: &[&DescendantPatch]) -> Arc<[PatchRef]> {
+        active
+            .iter()
+            .cloned()
+            .chain(
+                matched
+                    .iter()
+                    .flat_map(|patch| PatchRef::all(&patch.scene.descendant_patches)),
+            )
+            .collect()
+    }
+}
+
+/// Where in the scene an entity is, for the error of one that fails: which of its relationship's
+/// scenes it is, and the same of the entity it is related to.
+struct Trail {
+    relationship_name: &'static str,
+    index: usize,
+    parent: Option<Arc<Trail>>,
+}
+
+/// What is left to do of a scene's application.
+enum Step {
+    /// The related entities of `target` from `next` on, each followed by all that is below it.
+    Related {
+        scenes: Arc<RelatedResolvedScenes>,
+        next: usize,
+        target: Entity,
+        active: Arc<[PatchRef]>,
+        trail: Option<Arc<Trail>>,
+    },
+    /// An entity below which everything is spawned.
+    Ready(Entity),
+}
+
+/// The steps left of a scene's application, the next one last: a walk of the scene, each entity
+/// before those below it, that can stop after any of them.
+#[derive(Default)]
+struct Steps(Vec<Step>);
+
+/// What a [`Steps::step`] did.
+enum Stepped {
+    /// Spawned an entity.
+    Entity,
+    /// Spawned nothing.
+    Between,
+}
+
+impl Steps {
+    /// `scene`'s related entities are to be spawned for `target`, before what is left already.
+    fn relate(
+        &mut self,
+        scene: &ResolvedScene,
+        target: Entity,
+        active: &Arc<[PatchRef]>,
+        trail: &Option<Arc<Trail>>,
+    ) {
+        self.0
+            .extend(scene.related.values().rev().map(|scenes| Step::Related {
+                scenes: scenes.clone(),
+                next: 0,
+                target,
+                active: active.clone(),
+                trail: trail.clone(),
+            }));
+    }
+
+    /// Does the next step, and says what it was; `None` with none left.
+    fn step(
+        &mut self,
+        world: &mut World,
+        entity_references: &mut SceneEntityReferences,
+        bundle_scratch: &mut BundleScratch,
+        recorder: &mut Option<&mut Vec<Entity>>,
+    ) -> Result<Option<Stepped>, ApplySceneError> {
+        let (scenes, index, target, active, trail) = match self.0.pop() {
+            None => return Ok(None),
+            Some(Step::Ready(entity)) => {
+                if world.entities().contains(entity) {
+                    world.trigger(Ready { entity });
+                }
+                return Ok(Some(Stepped::Between));
+            }
+            Some(Step::Related {
+                scenes,
+                next,
+                target,
+                active,
+                trail,
+            }) => {
+                // The entity these relate to can be despawned by what its spawning set off, or
+                // between two frames: nothing is spawned for it.
+                if next >= scenes.scenes.len() || !world.entities().contains(target) {
+                    return Ok(Some(Stepped::Between));
+                }
+                self.0.push(Step::Related {
+                    scenes: scenes.clone(),
+                    next: next + 1,
+                    target,
+                    active: active.clone(),
+                    trail: trail.clone(),
+                });
+                (scenes, next, target, active, trail)
+            }
+        };
+
+        let scene = &scenes.scenes[index];
+        let entity = match scene.entity_references.first().copied() {
+            Some(entity_reference) => entity_references.get(entity_reference, world),
+            None => world.spawn_empty().id(),
+        };
+        // A related entity is scene-owned however it was obtained: either it was
+        // spawned right here, or it was materialized earlier in this same apply by a
+        // forward `#Name` reference.
+        if let Some(spawned) = recorder.as_deref_mut() {
+            spawned.push(entity);
+        }
+        // Materialized by a reference, and despawned since.
+        let Ok(mut entity) = world.get_entity_mut(entity) else {
+            return Ok(Some(Stepped::Between));
+        };
+        let trail = Arc::new(Trail {
+            relationship_name: scenes.relationship_name,
+            index,
+            parent: trail,
+        });
+        scene
+            .apply_entity(
+                &mut TemplateContext::new(&mut entity, entity_references),
+                bundle_scratch,
+                &active,
+                Some(trail.clone()),
+                |context, bundle_writer| {
+                    // SAFETY: `context` is used to write all previous `bundle_writer` components
+                    // and is also used to write this relationship component
+                    unsafe {
+                        (scenes.insert_relationship)(
+                            bundle_writer,
+                            // SAFETY: World is only used for component registration, which does not affect
+                            // the entity location
+                            &mut context.entity.world_mut().components_registrator(),
+                            target,
+                        );
+                    }
+                },
+                self,
+            )
+            .map_err(|mut error| {
+                let mut at = Some(&trail);
+                while let Some(trail) = at {
+                    error = ApplySceneError::RelatedSceneError {
+                        relationship_type_name: trail.relationship_name,
+                        index: trail.index,
+                        error: Box::new(error),
+                    };
+                    at = trail.parent.as_ref();
+                }
+                error
+            })?;
+        Ok(Some(Stepped::Entity))
+    }
+}
+
+/// A scene's application that goes on over several frames: see
+/// [`SpawnOverFrames`](crate::SpawnOverFrames).
+pub(crate) struct Application {
+    steps: Steps,
+    entity_references: SceneEntityReferences,
+    spawned: Vec<Entity>,
+}
+
+impl Application {
+    /// Applies `scene` to `entity` itself; all that is below it is left to [`Self::go_on`].
+    pub(crate) fn begin(
+        scene: &ResolvedSceneRoot,
+        entity: &mut EntityWorldMut,
+        bundle_scratch: &mut BundleScratch,
+    ) -> Result<Self, ApplySceneError> {
+        let mut application = Self {
+            steps: Steps::default(),
+            entity_references: SceneEntityReferences::default(),
+            spawned: Vec::new(),
+        };
+        let result = scene.scene.apply_entity(
+            &mut TemplateContext::new(entity, &mut application.entity_references),
+            bundle_scratch,
+            &[],
+            None,
+            |_, _| {},
+            &mut application.steps,
+        );
+        entity.world_scope(|world| drop_unwritten(bundle_scratch, world));
+        result.map(|()| application)
+    }
+
+    /// Goes on with it until `until` (to its end without one), one entity at the least. Whether it
+    /// has ended; one that fails has too.
+    pub(crate) fn go_on(
+        &mut self,
+        world: &mut World,
+        bundle_scratch: &mut BundleScratch,
+        until: Option<Instant>,
+    ) -> Result<bool, ApplySceneError> {
+        let mut recorder = Some(&mut self.spawned);
+        loop {
+            let stepped = self.steps.step(
+                world,
+                &mut self.entity_references,
+                bundle_scratch,
+                &mut recorder,
+            );
+            drop_unwritten(bundle_scratch, world);
+            match stepped? {
+                None => return Ok(true),
+                Some(Stepped::Entity) if until.is_some_and(|until| Instant::now() >= until) => {
+                    return Ok(false);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Every entity it spawned but `root`, sorted, as [`ResolvedSceneRoot::apply_recording`]
+    /// records them.
+    pub(crate) fn into_spawned(self, root: Entity) -> Vec<Entity> {
+        let mut spawned = self.spawned;
+        spawned.extend(self.entity_references.iter());
+        recorded(&mut spawned, root);
+        spawned
+    }
+}
+
+/// Everything an application recorded as spawned: once each, sorted, `root` left out.
+fn recorded(spawned: &mut Vec<Entity>, root: Entity) {
+    // A related scene whose `#Name` resolves to the root would otherwise schedule the instance
+    // entity itself for despawn on the next reload.
+    spawned.retain(|spawned| *spawned != root);
+    spawned.sort_unstable();
+    spawned.dedup();
+}
+
+/// Drops the components a failed application left in `bundle_scratch`, never written to `world`.
+fn drop_unwritten(bundle_scratch: &mut BundleScratch, world: &World) {
+    if !bundle_scratch.is_empty() {
+        // SAFETY: the scratch is only used with the world its components are registered in
+        unsafe {
+            bundle_scratch.manual_drop(world.components());
+        }
     }
 }
 
@@ -1195,7 +1416,7 @@ fn descendant_patches_below<'s, 'a>(
             .chain(
                 matched
                     .iter()
-                    .flat_map(|patch| &patch.scene.descendant_patches),
+                    .flat_map(|patch| patch.scene.descendant_patches.iter()),
             )
             .collect(),
     )
@@ -1304,7 +1525,7 @@ impl<'a> InheritedEntity<'a> {
                 below
                     .iter()
                     .copied()
-                    .chain(&self.scene.descendant_patches)
+                    .chain(self.scene.descendant_patches.iter())
                     .collect()
             };
             visit_related(cached, &inherited);

@@ -1024,6 +1024,8 @@ impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<QueuedScenes>()
             .init_resource::<WaitingScenes>()
+            .init_resource::<SpreadScenes>()
+            .init_resource::<SceneSpawnBudget>()
             .init_asset::<ScenePatch>()
             .init_asset::<SceneListPatch>()
             // Registered so a .bsn can reference another .bsn by path.
@@ -3037,12 +3039,12 @@ mod tests {
     fn despawn_on_failed_spawn() {
         let mut app = test_app();
         let world = app.world_mut();
-        let current_entities = world.entities().len();
+        let current_entities = world.entities().count_spawned();
         let result = world.spawn_scene(bsn! {
            Fail
         });
         assert!(result.is_err());
-        assert_eq!(current_entities, world.entities().len());
+        assert_eq!(current_entities, world.entities().count_spawned());
     }
 
     // NOTE: function scene caching is not yet implemented

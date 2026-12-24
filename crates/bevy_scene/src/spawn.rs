@@ -1,6 +1,6 @@
 use crate::{
-    ApplySceneError, ResolvedSceneRoot, Scene, SceneInstanceState, SceneList, SceneListPatch,
-    ScenePatch, ScenePatchInstance, SpawnSceneError,
+    resolved_scene::Application, ApplySceneError, ResolvedSceneRoot, Scene, SceneInstanceState,
+    SceneList, SceneListPatch, ScenePatch, ScenePatchInstance, SpawnSceneError,
 };
 use alloc::sync::Arc;
 use bevy_asset::{AssetEvent, AssetId, AssetPath, AssetServer, Assets, Handle};
@@ -9,6 +9,8 @@ use bevy_ecs::{
     relationship::Relationship,
 };
 use bevy_platform::collections::{HashMap, HashSet};
+use core::time::Duration;
+use std::time::Instant;
 use tracing::error;
 
 /// Adds scene spawning functionality to [`World`].
@@ -777,13 +779,23 @@ fn apply_to_instance(
         .get_mut::<SceneInstanceState>(entity)
         .map(|mut state| core::mem::take(&mut state.spawned))
         .unwrap_or_default();
-    for previous in spawned.drain(..) {
-        if let Ok(entity_mut) = world.get_entity_mut(previous) {
-            // Despawning is recursive through linked-spawn relationships such as `Children`,
-            // so descendants added at runtime go too. That is the documented state loss.
-            entity_mut.despawn();
-        }
+    // One still spawning is as much the previous generation, as far as it got.
+    let mut scenes = world.resource_mut::<SpreadScenes>();
+    if let Some(at) = scenes
+        .0
+        .iter()
+        .position(|(instance, _)| *instance == entity)
+    {
+        let (_, application) = scenes.0.remove(at);
+        spawned.extend(application.into_spawned(entity));
     }
+    despawn_all(world, spawned.drain(..));
+
+    let over_frames = world.resource::<SceneSpawnBudget>().0.is_some()
+        && world.get::<SpawnOverFrames>(entity).is_some()
+        && world
+            .get::<SceneInstanceState>(entity)
+            .is_some_and(|state| !state.applied);
 
     let result = {
         let Ok(mut entity_mut) = world.get_entity_mut(entity) else {
@@ -793,6 +805,16 @@ fn apply_to_instance(
             // Set before applying: if the apply fails half way, the instance is still "live" and
             // whatever landed in `spawned` must still be cleaned up by the next reload.
             state.applied = true;
+        }
+        if over_frames {
+            let application = Application::begin(resolved, &mut entity_mut, bundle_scratch)?;
+            entity_mut.world_scope(|world| {
+                world
+                    .resource_mut::<SpreadScenes>()
+                    .0
+                    .push((entity, application));
+            });
+            return Ok(());
         }
         // `spawned` reuses the previous application's allocation.
         resolved.apply_recording(&mut entity_mut, bundle_scratch, &mut spawned)
@@ -873,6 +895,92 @@ pub struct QueuedScenes {
     new_scene_entities: Vec<(Entity, Handle<ScenePatch>)>,
     related_scene_list_spawns: Vec<(RelatedSceneListSpawn, Handle<SceneListPatch>)>,
     scene_list_spawns: Vec<Handle<SceneListPatch>>,
+}
+
+/// The time a frame gives to scenes that spawn over many of them ([`SpawnOverFrames`]): each frame
+/// at least one entity is spawned, and more until this has gone. `None`, the default, spawns them
+/// whole, as any other scene.
+///
+/// An app sets it to a share of its display's period while somebody watches, and to `None` behind a
+/// loading screen.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneSpawnBudget(pub Option<Duration>);
+
+/// Beside a [`ScenePatchInstance`]: the scene's first application is spread over as many frames as
+/// [`SceneSpawnBudget`] makes of it, so a large scene does not hold one frame up for all of its
+/// entities.
+///
+/// The instance entity itself gets its own components in the first of those frames; the entities
+/// below it follow in the order they always spawn in, each parent before its children.
+/// [`Ready`](crate::Ready) fires for an entity once all below it is spawned, so the instance's own
+/// comes in the last frame: until then the scene is there in part, and is not to be used.
+///
+/// A re-application (a hot reload, a replaced [`ScenePatchInstance`]) happens whole in one frame.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct SpawnOverFrames;
+
+/// The instances whose scene is spawning over several frames ([`SpawnOverFrames`]), the first asked
+/// for first.
+#[derive(Resource, Default)]
+pub struct SpreadScenes(Vec<(Entity, Application)>);
+
+impl SpreadScenes {
+    /// Whether `instance`'s scene is there only in part.
+    pub fn contains(&self, instance: Entity) -> bool {
+        self.0.iter().any(|(entity, _)| *entity == instance)
+    }
+}
+
+/// Goes on with the scenes that spawn over several frames for a [`SceneSpawnBudget`]'s time.
+fn spread(world: &mut World, bundle_scratch: &mut BundleScratch) {
+    if world.resource::<SpreadScenes>().0.is_empty() {
+        return;
+    }
+    let budget = world.resource::<SceneSpawnBudget>().0;
+    let until = budget.map(|budget| Instant::now() + budget);
+    // Taken out one at a time and put back: what a scene's spawning sets off may ask for another.
+    loop {
+        let mut scenes = world.resource_mut::<SpreadScenes>();
+        if scenes.0.is_empty() {
+            return;
+        }
+        let (instance, mut application) = scenes.0.remove(0);
+        if !world.entities().contains(instance) {
+            // Despawned with what was below it. What a reference made ahead of its place in the
+            // scene is below nothing yet.
+            despawn_all(world, application.into_spawned(instance));
+            continue;
+        }
+        let ended = application.go_on(world, bundle_scratch, until);
+        if let Err(err) = &ended {
+            error!("Failed to apply the rest of a scene to entity {instance}: {err}");
+        }
+        if matches!(ended, Ok(false)) {
+            world
+                .resource_mut::<SpreadScenes>()
+                .0
+                .insert(0, (instance, application));
+        } else {
+            let spawned = application.into_spawned(instance);
+            if let Some(mut state) = world.get_mut::<SceneInstanceState>(instance) {
+                state.spawned = spawned;
+            }
+        }
+        if until.is_some_and(|until| Instant::now() >= until) {
+            return;
+        }
+    }
+}
+
+/// Despawns a scene's entities, those already gone passed over. Despawning is recursive through
+/// linked-spawn relationships such as `Children`, so descendants added at runtime go too: the
+/// documented state loss of a reload.
+fn despawn_all(world: &mut World, spawned: impl IntoIterator<Item = Entity>) {
+    for entity in spawned {
+        if let Ok(entity) = world.get_entity_mut(entity) {
+            entity.despawn();
+        }
+    }
 }
 
 /// A [`Resource`] that tracks entities / scenes that are waiting for an asset to load
@@ -996,6 +1104,8 @@ pub fn spawn_queued(
                 },
             );
 
+            spread(world, &mut bundle_scratch);
+
             loop {
                 core::mem::swap(&mut *world.resource_mut::<QueuedScenes>(), &mut queued);
                 if queued.is_empty() {
@@ -1085,7 +1195,10 @@ impl QueuedScenes {
 
 #[cfg(test)]
 mod tests {
-    use super::{EntityCommandsSceneExt, EntityWorldMutSceneExt, WorldSceneExt};
+    use super::{
+        EntityCommandsSceneExt, EntityWorldMutSceneExt, SceneSpawnBudget, SpawnOverFrames,
+        WorldSceneExt,
+    };
     use crate::test_support::{memory_asset_app, run_app_until, test_app};
     use crate::{
         self as bevy_scene, bsn, Ready, Scene, SceneInstanceState, ScenePatch, ScenePatchInstance,
@@ -1096,6 +1209,7 @@ mod tests {
     use bevy_ecs::{name::Name, prelude::*, template::FromTemplate};
     use bevy_platform::collections::HashMap;
     use bevy_reflect::TypePath;
+    use core::time::Duration;
     use std::{path::Path, sync::Mutex};
 
     #[derive(Component, Default, FromTemplate)]
@@ -1136,6 +1250,191 @@ mod tests {
         // Pre-existing child entity still exists, but is no longer listed under root.
         assert!(world.get_entity(pre_existing).is_ok());
         assert!(!children.contains(&pre_existing));
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Spread over frames
+    // ---------------------------------------------------------------------------------------
+
+    /// Every entity [`Ready`] fired for, by name, in order.
+    #[derive(Resource, Default)]
+    struct ReadyOrder(Vec<String>);
+
+    fn note_ready(ready: On<Ready>, names: Query<&Name>, mut order: ResMut<ReadyOrder>) {
+        order.0.push(
+            names
+                .get(ready.entity)
+                .map_or("-".into(), ToString::to_string),
+        );
+    }
+
+    /// Two branches of two, and a reference forward from the first to the last: eight entities.
+    fn a_tree() -> impl Scene {
+        bsn! {
+            #Root
+            Children [
+                #A
+                Children [
+                    #A1 Points(#B2)
+                    --
+                    #A2
+                ]
+                --
+                #B
+                Children [
+                    #B1
+                    --
+                    #B2
+                ]
+                --
+                #C
+            ]
+        }
+    }
+
+    #[derive(Component, FromTemplate)]
+    struct Points(Entity);
+
+    /// An app whose scenes spread, a frame's share too short for more than one entity.
+    fn spreading_app(budget: Option<Duration>) -> App {
+        let mut app = test_app();
+        app.init_resource::<ReadyOrder>()
+            .insert_resource(SceneSpawnBudget(budget))
+            .add_observer(note_ready);
+        app
+    }
+
+    /// The names below `entity`, each parent before its children.
+    fn names_below(app: &App, entity: Entity) -> Vec<String> {
+        let world = app.world();
+        let mut names = Vec::new();
+        for child in world.get::<Children>(entity).into_iter().flatten().copied() {
+            names.push(
+                world
+                    .get::<Name>(child)
+                    .map_or("-".into(), ToString::to_string),
+            );
+            names.extend(names_below(app, child));
+        }
+        names
+    }
+
+    const ALL: [&str; 7] = ["A", "A1", "A2", "B", "B1", "B2", "C"];
+    const READY: [&str; 8] = ["A1", "A2", "A", "B1", "B2", "B", "C", "Root"];
+
+    #[test]
+    fn a_scene_over_frames_is_the_same_scene_and_ready_at_its_end() {
+        let mut app = spreading_app(Some(Duration::ZERO));
+        let root = app
+            .world_mut()
+            .queue_spawn_scene(a_tree())
+            .insert(SpawnOverFrames)
+            .id();
+        let mut frames = 0;
+        let mut before = 0;
+        while app.world().resource::<ReadyOrder>().0.len() < READY.len() {
+            app.update();
+            frames += 1;
+            assert!(frames < 100, "never ready");
+            let now = names_below(&app, root).len();
+            assert!(now <= before + 1, "one entity a frame: {before} then {now}");
+            before = now;
+        }
+        assert!(frames >= ALL.len(), "over frames, not in {frames}");
+        assert_eq!(names_below(&app, root), ALL);
+        assert_eq!(app.world().resource::<ReadyOrder>().0, READY);
+        // The reference made before its entity was spawned is that entity.
+        let world = app.world_mut();
+        let points = world.query::<&Points>().single(world).unwrap().0;
+        assert_eq!(world.get::<Name>(points).unwrap().as_str(), "B2");
+        let recorded = &world.get::<SceneInstanceState>(root).unwrap().spawned;
+        assert_eq!(recorded.len(), ALL.len());
+        assert!(recorded.is_sorted());
+    }
+
+    /// With no budget, and for a scene that did not ask, a scene spawns whole in its frame.
+    #[test]
+    fn a_scene_spawns_whole_with_no_budget_or_unasked() {
+        for (budget, asked) in [(None, true), (Some(Duration::ZERO), false)] {
+            let mut app = spreading_app(budget);
+            let mut root = app.world_mut().queue_spawn_scene(a_tree());
+            if asked {
+                root.insert(SpawnOverFrames);
+            }
+            let root = root.id();
+            run_app_until(&mut app, |app| !names_below(app, root).is_empty());
+            assert_eq!(names_below(&app, root), ALL);
+            assert_eq!(app.world().resource::<ReadyOrder>().0, READY);
+        }
+    }
+
+    /// The budget taken off half way (a loading screen comes up): the rest spawns at once.
+    #[test]
+    fn a_scene_half_spawned_ends_at_once_when_the_budget_goes() {
+        let mut app = spreading_app(Some(Duration::ZERO));
+        let root = app
+            .world_mut()
+            .queue_spawn_scene(a_tree())
+            .insert(SpawnOverFrames)
+            .id();
+        run_app_until(&mut app, |app| names_below(app, root).len() == 3);
+        app.insert_resource(SceneSpawnBudget(None));
+        app.update();
+        assert_eq!(names_below(&app, root), ALL);
+    }
+
+    /// The instance despawned while half its scene is up leaves nothing behind, a forward
+    /// reference's entity included.
+    #[test]
+    fn an_instance_gone_half_spawned_leaves_nothing() {
+        let mut app = spreading_app(Some(Duration::ZERO));
+        let before = app.world().entities().count_spawned();
+        let root = app
+            .world_mut()
+            .queue_spawn_scene(a_tree())
+            .insert(SpawnOverFrames)
+            .id();
+        run_app_until(&mut app, |app| names_below(app, root).len() == 2);
+        app.world_mut().entity_mut(root).despawn();
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(app.world().entities().count_spawned(), before);
+        assert!(!app
+            .world()
+            .resource::<ReadyOrder>()
+            .0
+            .contains(&"Root".into()));
+    }
+
+    /// A scene reloaded while half of it is up is the new scene, once and whole.
+    #[test]
+    fn a_scene_reloaded_half_spawned_is_the_new_one_alone() {
+        let scenes = FakeScenes::default();
+        scenes.write("tree.fakescene", a_tree);
+        let mut app = hot_reload_app(&scenes, &["tree.fakescene"]);
+        let handle = load_and_settle(&mut app, "tree.fakescene");
+        app.insert_resource(SceneSpawnBudget(Some(Duration::ZERO)));
+        let before = app.world().entities().count_spawned();
+        let root = app
+            .world_mut()
+            .spawn((ScenePatchInstance(handle), SpawnOverFrames))
+            .id();
+        run_app_until(&mut app, |app| names_below(app, root).len() == 2);
+        scenes.write(
+            "tree.fakescene",
+            || bsn! { #Root Children [ #New -- #Newer ] },
+        );
+        reload(&app, "tree.fakescene");
+        app.insert_resource(SceneSpawnBudget(Some(Duration::ZERO)));
+        run_app_until(&mut app, |app| {
+            names_below(app, root).iter().any(|name| name == "New")
+        });
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(names_below(&app, root), ["New", "Newer"]);
+        assert_eq!(app.world().entities().count_spawned(), before + 3);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1223,7 +1522,7 @@ mod tests {
                 if !self.0.is_blocked(&path) {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(Duration::from_millis(1));
             }
             let scene = {
                 let scenes = self.0 .0.lock().unwrap();
@@ -2027,9 +2326,9 @@ mod tests {
         scenes.block("base.fakescene");
         reload(&app, "base.fakescene");
         reload(&app, "derived.fakescene");
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(300));
         scenes.unblock("base.fakescene");
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(300));
         for _ in 0..50 {
             app.update();
         }
