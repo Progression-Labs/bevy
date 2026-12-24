@@ -9,7 +9,10 @@ extern crate alloc;
 use alloc::sync::Arc;
 use std::{path::Path, sync::Mutex};
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{
+    any::TypeId,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use bevy_app::{App, TaskPoolPlugin, Update};
 use bevy_asset::{
@@ -469,6 +472,63 @@ fn spawns_scene_patch_instance_from_bsn() {
             z: 0.0
         }
     );
+}
+
+/// A scene that includes no other is resolved where it is loaded, off the main thread, and still
+/// spawns only once what it asks for has loaded: here an image that never does.
+#[test]
+fn a_scene_is_resolved_where_it_is_loaded() {
+    let dir = Dir::default();
+    dir.insert_asset_text(
+        Path::new("a.bsn"),
+        "Position { x: 1.0 } Children [ Sprite { image: \"never.png\" } ]",
+    );
+    let mut app = test_app(&dir);
+    let asset_server = app.world().resource::<AssetServer>().clone();
+    let handle = asset_server.load::<ScenePatch>("a.bsn");
+    let id = app
+        .world_mut()
+        .spawn(ScenePatchInstance(handle.clone()))
+        .id();
+    run_app_until(&mut app, |app| {
+        app.world()
+            .resource::<Assets<ScenePatch>>()
+            .get(&handle)
+            .is_some()
+    });
+    for _ in 0..10 {
+        app.update();
+    }
+    let patch = app
+        .world()
+        .resource::<Assets<ScenePatch>>()
+        .get(&handle)
+        .unwrap();
+    assert!(patch.prepared.is_some(), "its loader resolved it");
+    assert!(patch.resolved.is_none(), "its image is not there");
+    assert!(patch.authored.contains(&TypeId::of::<Position>()));
+    assert!(
+        patch.authored.contains(&TypeId::of::<Sprite>()),
+        "below its root too"
+    );
+    assert!(app.world().get::<Position>(id).is_none(), "so it waits");
+}
+
+/// One that includes another waits for it: its resolve reads the other's.
+#[test]
+fn a_scene_on_a_base_is_resolved_after_it() {
+    let dir = Dir::default();
+    dir.insert_asset_text(Path::new("a.bsn"), ":\"never.bsn\" Position { x: 1.0 }");
+    let mut app = test_app(&dir);
+    let handle = load_and_settle(&mut app, "a.bsn");
+    let patch = app
+        .world()
+        .resource::<Assets<ScenePatch>>()
+        .get(&handle)
+        .unwrap();
+    assert!(patch.prepared.is_none() && patch.resolved.is_none());
+    assert!(patch.scene.is_some());
+    assert!(patch.authored.contains(&TypeId::of::<Position>()));
 }
 
 #[test]

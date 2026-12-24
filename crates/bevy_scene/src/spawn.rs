@@ -637,20 +637,29 @@ pub fn resolve_scene_patches(
                 // `get_mut_untracked` rather than `get_mut`: storing the resolved scene is
                 // bookkeeping, not a change to what the asset means, and `get_mut`'s drop guard
                 // would queue an `AssetEvent::Modified` on every single resolve.
-                if let Some(scene) = patches.get_mut_untracked(id).and_then(|p| p.scene.take()) {
-                    match ResolvedSceneRoot::resolve(scene, &assets, &patches, type_registry) {
-                        Ok(resolved) => {
-                            let patch = patches.get_mut_untracked(id).unwrap();
-                            patch.resolved = Some(Arc::new(resolved));
-                            if is_reload {
-                                reload_dependents(id, &assets, &patches);
-                            }
-                        }
-                        // A `.bsn` file that no longer parses (or no longer resolves) leaves the
-                        // new value with `resolved: None`, and every live instance keeps rendering
-                        // the last good version.
-                        Err(err) => error!("Failed to resolve scene {id}: {err}"),
+                let Some(patch) = patches.get_mut_untracked(id) else {
+                    continue;
+                };
+                // Its loader resolved it already, unless it includes another scene.
+                let resolved = match (patch.prepared.take(), patch.scene.take()) {
+                    (Some(prepared), _) => Ok(prepared),
+                    (None, Some(scene)) => {
+                        ResolvedSceneRoot::resolve(scene, &assets, &patches, type_registry)
                     }
+                    (None, None) => continue,
+                };
+                match resolved {
+                    Ok(resolved) => {
+                        let patch = patches.get_mut_untracked(id).unwrap();
+                        patch.resolved = Some(Arc::new(resolved));
+                        if is_reload {
+                            reload_dependents(id, &assets, &patches);
+                        }
+                    }
+                    // A `.bsn` file that no longer parses (or no longer resolves) leaves the
+                    // new value with `resolved: None`, and every live instance keeps rendering
+                    // the last good version.
+                    Err(err) => error!("Failed to resolve scene {id}: {err}"),
                 }
             }
             AssetEvent::Removed { id } => {
