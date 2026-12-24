@@ -50,6 +50,7 @@ impl ResolvedSceneRoot {
             },
             &mut resolved_scene,
         )?;
+        resolved_scene.count(patches);
         Ok(ResolvedSceneRoot {
             scene: resolved_scene,
         })
@@ -254,6 +255,9 @@ pub struct ResolvedScene {
     /// The patches this scene makes to descendants of its cached scene, which apply when the
     /// cached scene's related entities are spawned.
     descendant_patches: Arc<Vec<DescendantPatch>>,
+    /// How many entities it is: its own and all below it, its cached scene's among them
+    /// ([`Self::count`]).
+    entities: usize,
 }
 
 /// A patch an inheriting [`ResolvedScene`] makes to one of the entities its cached scene spawns
@@ -431,7 +435,8 @@ impl ResolvedScene {
         // cached scene's, and it is ready once they all are.
         let target = context.entity.id();
         let below = PatchRef::below(active, &matched);
-        steps.0.push(Step::Ready(target));
+        steps.begin(self.entities);
+        steps.left.push(Step::Ready(target));
         steps.relate(self, target, &below, &trail);
         if let Some((_, resolved_cached)) = &resolved_cached {
             // This scene's own descendant patches reach only what its cached scene spawns.
@@ -479,6 +484,23 @@ impl ResolvedScene {
                 .map_err(ApplySceneError::TemplateBuildError)?;
         }
         Ok(())
+    }
+
+    /// Counts [`Self::entities`], for it and every scene below it, once it is resolved.
+    fn count(&mut self, patches: &Assets<ScenePatch>) -> usize {
+        // What its cached scene is, the entity itself among it.
+        let cached = self
+            .cached
+            .as_ref()
+            .and_then(|cached| patches.get(&cached.handle)?.resolved.as_ref())
+            .map_or(1, |resolved| resolved.scene.entities);
+        self.entities = cached;
+        for related in self.related.values_mut() {
+            for scene in &mut resolving(related).scenes {
+                self.entities += scene.count(patches);
+            }
+        }
+        self.entities
     }
 
     /// This will get the [`Template`], if it already exists in this [`ResolvedScene`]. If it doesn't exist,
@@ -793,7 +815,15 @@ enum Step {
 /// The steps left of a scene's application, the next one last: a walk of the scene, each entity
 /// before those below it, that can stop after any of them.
 #[derive(Default)]
-struct Steps(Vec<Step>);
+struct Steps {
+    left: Vec<Step>,
+    /// The most entities a scene can be to be spawned in one go ([`SpawnOverFrames::whole`]).
+    ///
+    /// [`SpawnOverFrames::whole`]: crate::SpawnOverFrames::whole
+    whole: usize,
+    /// How many steps are left once the scene being spawned in one go is.
+    until: Option<usize>,
+}
 
 /// What a [`Steps::step`] did.
 enum Stepped {
@@ -804,6 +834,21 @@ enum Stepped {
 }
 
 impl Steps {
+    /// An entity of a scene of `entities` was spawned, and what is below it is about to be added.
+    fn begin(&mut self, entities: usize) {
+        if self.until.is_none() && entities <= self.whole {
+            self.until = Some(self.left.len());
+        }
+    }
+
+    /// Whether it may stop here: not within what is spawned in one go.
+    fn between(&mut self) -> bool {
+        if self.until.is_some_and(|until| self.left.len() <= until) {
+            self.until = None;
+        }
+        self.until.is_none()
+    }
+
     /// `scene`'s related entities are to be spawned for `target`, before what is left already.
     fn relate(
         &mut self,
@@ -812,7 +857,7 @@ impl Steps {
         active: &Arc<[PatchRef]>,
         trail: &Option<Arc<Trail>>,
     ) {
-        self.0
+        self.left
             .extend(scene.related.values().rev().map(|scenes| Step::Related {
                 scenes: scenes.clone(),
                 next: 0,
@@ -830,7 +875,7 @@ impl Steps {
         bundle_scratch: &mut BundleScratch,
         recorder: &mut Option<&mut Vec<Entity>>,
     ) -> Result<Option<Stepped>, ApplySceneError> {
-        let (scenes, index, target, active, trail) = match self.0.pop() {
+        let (scenes, index, target, active, trail) = match self.left.pop() {
             None => return Ok(None),
             Some(Step::Ready(entity)) => {
                 if world.entities().contains(entity) {
@@ -850,7 +895,7 @@ impl Steps {
                 if next >= scenes.scenes.len() || !world.entities().contains(target) {
                     return Ok(Some(Stepped::Between));
                 }
-                self.0.push(Step::Related {
+                self.left.push(Step::Related {
                     scenes: scenes.clone(),
                     next: next + 1,
                     target,
@@ -921,58 +966,79 @@ impl Steps {
 /// A scene's application that goes on over several frames: see
 /// [`SpawnOverFrames`](crate::SpawnOverFrames).
 pub(crate) struct Application {
+    /// The scene, until its first frame applies it to the instance's entity itself.
+    scene: Option<Arc<ResolvedSceneRoot>>,
     steps: Steps,
     entity_references: SceneEntityReferences,
     spawned: Vec<Entity>,
 }
 
 impl Application {
-    /// Applies `scene` to `entity` itself; all that is below it is left to [`Self::go_on`].
-    pub(crate) fn begin(
-        scene: &ResolvedSceneRoot,
-        entity: &mut EntityWorldMut,
-        bundle_scratch: &mut BundleScratch,
-    ) -> Result<Self, ApplySceneError> {
-        let mut application = Self {
-            steps: Steps::default(),
+    /// `scene`'s application, nothing of it done yet; parts of it of up to `whole` entities are
+    /// spawned in one go.
+    pub(crate) fn new(scene: Arc<ResolvedSceneRoot>, whole: usize) -> Self {
+        Self {
+            scene: Some(scene),
+            steps: Steps {
+                whole,
+                ..Default::default()
+            },
             entity_references: SceneEntityReferences::default(),
             spawned: Vec::new(),
-        };
-        let result = scene.scene.apply_entity(
-            &mut TemplateContext::new(entity, &mut application.entity_references),
-            bundle_scratch,
-            &[],
-            None,
-            |_, _| {},
-            &mut application.steps,
-        );
-        entity.world_scope(|world| drop_unwritten(bundle_scratch, world));
-        result.map(|()| application)
+        }
     }
 
     /// Goes on with it until `until` (to its end without one), one entity at the least. Whether it
-    /// has ended; one that fails has too.
+    /// has ended; one that fails has too. `instance` is the entity it is applied to.
     pub(crate) fn go_on(
         &mut self,
         world: &mut World,
+        instance: Entity,
         bundle_scratch: &mut BundleScratch,
         until: Option<Instant>,
     ) -> Result<bool, ApplySceneError> {
+        let result = self.go_on_until(world, instance, bundle_scratch, until);
+        drop_unwritten(bundle_scratch, world);
+        result
+    }
+
+    fn go_on_until(
+        &mut self,
+        world: &mut World,
+        instance: Entity,
+        bundle_scratch: &mut BundleScratch,
+        until: Option<Instant>,
+    ) -> Result<bool, ApplySceneError> {
+        let mut spawned = false;
+        if let Some(scene) = self.scene.take() {
+            let Ok(mut entity) = world.get_entity_mut(instance) else {
+                return Ok(true);
+            };
+            scene.scene.apply_entity(
+                &mut TemplateContext::new(&mut entity, &mut self.entity_references),
+                bundle_scratch,
+                &[],
+                None,
+                |_, _| {},
+                &mut self.steps,
+            )?;
+            spawned = true;
+        }
         let mut recorder = Some(&mut self.spawned);
         loop {
-            let stepped = self.steps.step(
+            let over = until.is_some_and(|until| Instant::now() >= until);
+            if spawned && self.steps.between() && over {
+                return Ok(self.steps.left.is_empty());
+            }
+            match self.steps.step(
                 world,
                 &mut self.entity_references,
                 bundle_scratch,
                 &mut recorder,
-            );
-            drop_unwritten(bundle_scratch, world);
-            match stepped? {
+            )? {
                 None => return Ok(true),
-                Some(Stepped::Entity) if until.is_some_and(|until| Instant::now() >= until) => {
-                    return Ok(false);
-                }
-                Some(_) => {}
+                Some(Stepped::Entity) => spawned = true,
+                Some(Stepped::Between) => {}
             }
         }
     }

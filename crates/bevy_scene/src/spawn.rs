@@ -776,7 +776,7 @@ fn patch_depends_on(
 fn apply_to_instance(
     world: &mut World,
     entity: Entity,
-    resolved: &ResolvedSceneRoot,
+    resolved: &Arc<ResolvedSceneRoot>,
     bundle_scratch: &mut BundleScratch,
 ) -> Result<(), ApplySceneError> {
     // Despawn the previous generation first: an instance is exactly one scene's content, so any
@@ -800,11 +800,12 @@ fn apply_to_instance(
     }
     despawn_all(world, spawned.drain(..));
 
-    let over_frames = world.resource::<SceneSpawnBudget>().0.is_some()
-        && world.get::<SpawnOverFrames>(entity).is_some()
-        && world
-            .get::<SceneInstanceState>(entity)
-            .is_some_and(|state| !state.applied);
+    let over_frames = world.get::<SpawnOverFrames>(entity).copied().filter(|_| {
+        world.resource::<SceneSpawnBudget>().0.is_some()
+            && world
+                .get::<SceneInstanceState>(entity)
+                .is_some_and(|state| !state.applied)
+    });
 
     let result = {
         let Ok(mut entity_mut) = world.get_entity_mut(entity) else {
@@ -815,14 +816,12 @@ fn apply_to_instance(
             // whatever landed in `spawned` must still be cleaned up by the next reload.
             state.applied = true;
         }
-        if over_frames {
-            let application = Application::begin(resolved, &mut entity_mut, bundle_scratch)?;
-            entity_mut.world_scope(|world| {
-                world
-                    .resource_mut::<SpreadScenes>()
-                    .0
-                    .push((entity, application));
-            });
+        if let Some(SpawnOverFrames { whole }) = over_frames {
+            // `spread` takes it on this frame, after the scenes that spawn whole.
+            world
+                .resource_mut::<SpreadScenes>()
+                .0
+                .push((entity, Application::new(resolved.clone(), whole)));
             return Ok(());
         }
         // `spawned` reuses the previous application's allocation.
@@ -919,14 +918,29 @@ pub struct SceneSpawnBudget(pub Option<Duration>);
 /// [`SceneSpawnBudget`] makes of it, so a large scene does not hold one frame up for all of its
 /// entities.
 ///
-/// The instance entity itself gets its own components in the first of those frames; the entities
-/// below it follow in the order they always spawn in, each parent before its children.
-/// [`Ready`](crate::Ready) fires for an entity once all below it is spawned, so the instance's own
-/// comes in the last frame: until then the scene is there in part, and is not to be used.
+/// Its entities spawn in the order they always do, each parent before its children. An entity that
+/// is at most [`Self::whole`] entities with all below it is there with all of them in one frame, so
+/// what looks at an object's parts as it is added finds them; only what holds more (a level, a
+/// town) is seen in part. [`Ready`](crate::Ready) fires for an entity once all below it is spawned,
+/// so the instance's own comes in the last frame: until then the scene is not to be used.
+///
+/// Scenes that spread take turns, the first asked for first: one that is small enough to spawn whole
+/// is still put off to a frame with time for it.
 ///
 /// A re-application (a hot reload, a replaced [`ScenePatchInstance`]) happens whole in one frame.
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct SpawnOverFrames;
+#[derive(Component, Clone, Copy, Debug)]
+pub struct SpawnOverFrames {
+    /// The most entities spawned in one frame whatever the budget: an object is never seen in part.
+    pub whole: usize,
+}
+
+impl Default for SpawnOverFrames {
+    /// 256: a character of 200 joints and what it wears. What it costs is a frame over its budget
+    /// by the time these take: 2.3 ms at 9 us an entity (a town of 8,400 took 75 ms).
+    fn default() -> Self {
+        Self { whole: 256 }
+    }
+}
 
 /// The instances whose scene is spawning over several frames ([`SpawnOverFrames`]), the first asked
 /// for first.
@@ -960,7 +974,7 @@ fn spread(world: &mut World, bundle_scratch: &mut BundleScratch) {
             despawn_all(world, application.into_spawned(instance));
             continue;
         }
-        let ended = application.go_on(world, bundle_scratch, until);
+        let ended = application.go_on(world, instance, bundle_scratch, until);
         if let Err(err) = &ended {
             error!("Failed to apply the rest of a scene to entity {instance}: {err}");
         }
@@ -1113,14 +1127,18 @@ pub fn spawn_queued(
                 },
             );
 
-            spread(world, &mut bundle_scratch);
-
-            loop {
-                core::mem::swap(&mut *world.resource_mut::<QueuedScenes>(), &mut queued);
-                if queued.is_empty() {
-                    break;
+            // What spreads spawns may ask for more, and be asked for by what spawns whole.
+            for last in [false, true] {
+                loop {
+                    core::mem::swap(&mut *world.resource_mut::<QueuedScenes>(), &mut queued);
+                    if queued.is_empty() {
+                        break;
+                    }
+                    queued.spawn_queued(world, &mut waiting, &mut bundle_scratch, &list_patches);
                 }
-                queued.spawn_queued(world, &mut waiting, &mut bundle_scratch, &list_patches);
+                if !last {
+                    spread(world, &mut bundle_scratch);
+                }
             }
         });
     });
@@ -1337,7 +1355,7 @@ mod tests {
         let root = app
             .world_mut()
             .queue_spawn_scene(a_tree())
-            .insert(SpawnOverFrames)
+            .insert(SpawnOverFrames { whole: 1 })
             .id();
         let mut frames = 0;
         let mut before = 0;
@@ -1361,6 +1379,73 @@ mod tests {
         assert!(recorded.is_sorted());
     }
 
+    /// What is small enough is never there in part: each branch of three comes in one frame, and
+    /// so does a scene of eight that may be whole, in its turn.
+    #[test]
+    fn a_small_part_of_a_scene_over_frames_comes_in_one() {
+        for (whole, counts) in [(3, vec![0, 3, 6, 7]), (7, vec![0, 3, 6, 7]), (8, vec![7])] {
+            let mut app = spreading_app(Some(Duration::ZERO));
+            let root = app
+                .world_mut()
+                .queue_spawn_scene(a_tree())
+                .insert(SpawnOverFrames { whole })
+                .id();
+            let mut seen = Vec::new();
+            for _ in 0..10 {
+                app.update();
+                if app.world().get::<Name>(root).is_some() {
+                    seen.push(names_below(&app, root).len());
+                }
+            }
+            seen.dedup();
+            assert_eq!(seen, counts, "up to {whole} in one frame");
+            assert_eq!(app.world().resource::<ReadyOrder>().0, READY);
+        }
+    }
+
+    /// A scene of two entities, one of them on a base of eight, is one of nine: what a base brings
+    /// counts for the size of what is spawned in one go.
+    #[test]
+    fn a_scene_on_a_large_base_is_large() {
+        let scenes = FakeScenes::default();
+        scenes.write("tree.fakescene", a_tree);
+        scenes.write(
+            "level.fakescene",
+            || bsn! { #Level Children [ :"tree.fakescene" ] },
+        );
+        let mut app = hot_reload_app(&scenes, &["tree.fakescene", "level.fakescene"]);
+        let handle = load_and_settle(&mut app, "level.fakescene");
+        app.insert_resource(SceneSpawnBudget(Some(Duration::ZERO)));
+        let root = app
+            .world_mut()
+            .spawn((ScenePatchInstance(handle), SpawnOverFrames { whole: 3 }))
+            .id();
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            app.update();
+            seen.push(names_below(&app, root).len());
+        }
+        seen.dedup();
+        assert_eq!(seen, [0, 1, 4, 7, 8]);
+    }
+
+    /// Two scenes asked for in one frame take turns.
+    #[test]
+    fn small_scenes_over_frames_come_a_frame_apart() {
+        let mut app = spreading_app(Some(Duration::ZERO));
+        let roots = [(); 2].map(|()| {
+            app.world_mut()
+                .queue_spawn_scene(a_tree())
+                .insert(SpawnOverFrames::default())
+                .id()
+        });
+        let below = |app: &App| roots.map(|root| names_below(app, root).len());
+        run_app_until(&mut app, |app| below(app)[0] > 0);
+        assert_eq!(below(&app), [7, 0]);
+        app.update();
+        assert_eq!(below(&app), [7, 7]);
+    }
+
     /// With no budget, and for a scene that did not ask, a scene spawns whole in its frame.
     #[test]
     fn a_scene_spawns_whole_with_no_budget_or_unasked() {
@@ -1368,7 +1453,7 @@ mod tests {
             let mut app = spreading_app(budget);
             let mut root = app.world_mut().queue_spawn_scene(a_tree());
             if asked {
-                root.insert(SpawnOverFrames);
+                root.insert(SpawnOverFrames { whole: 1 });
             }
             let root = root.id();
             run_app_until(&mut app, |app| !names_below(app, root).is_empty());
@@ -1384,7 +1469,7 @@ mod tests {
         let root = app
             .world_mut()
             .queue_spawn_scene(a_tree())
-            .insert(SpawnOverFrames)
+            .insert(SpawnOverFrames { whole: 1 })
             .id();
         run_app_until(&mut app, |app| names_below(app, root).len() == 3);
         app.insert_resource(SceneSpawnBudget(None));
@@ -1401,7 +1486,7 @@ mod tests {
         let root = app
             .world_mut()
             .queue_spawn_scene(a_tree())
-            .insert(SpawnOverFrames)
+            .insert(SpawnOverFrames { whole: 1 })
             .id();
         run_app_until(&mut app, |app| names_below(app, root).len() == 2);
         app.world_mut().entity_mut(root).despawn();
@@ -1427,7 +1512,7 @@ mod tests {
         let before = app.world().entities().count_spawned();
         let root = app
             .world_mut()
-            .spawn((ScenePatchInstance(handle), SpawnOverFrames))
+            .spawn((ScenePatchInstance(handle), SpawnOverFrames { whole: 1 }))
             .id();
         run_app_until(&mut app, |app| names_below(app, root).len() == 2);
         scenes.write(
