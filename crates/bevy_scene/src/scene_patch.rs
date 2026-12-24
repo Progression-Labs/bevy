@@ -13,7 +13,9 @@ use bevy_ecs::{
     template::FromTemplate,
     world::{EntityWorldMut, World},
 };
+use bevy_platform::collections::HashSet;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect, TypePath, TypeRegistry};
+use core::any::TypeId;
 use thiserror::Error;
 
 /// An [`Asset`] that holds a [`Scene`], tracks its dependencies, and holds the [`ResolvedSceneRoot`] (after the [`Scene`] has been loaded and resolved).
@@ -24,6 +26,12 @@ pub struct ScenePatch {
     /// The dependencies of `scene` (populated using [`Scene::register_dependencies`]). These are "asset dependencies" and will affect the load state.
     #[dependency]
     pub dependencies: Vec<UntypedHandle>,
+    /// The components `scene` sets on any of its entities ([`Scene::authored_components`]), its
+    /// bases' left out: they are their own patches'. There from the load on, resolved or not.
+    pub authored: HashSet<TypeId>,
+    /// `scene` resolved ahead of its dependencies by its loader ([`Self::prepare`]), which becomes
+    /// [`Self::resolved`] once they have loaded.
+    pub prepared: Option<ResolvedSceneRoot>,
     /// The [`ResolvedSceneRoot`], if exists. This is populated after the [`Scene`] has been loaded and resolved
     // TODO: consider breaking this out to prevent mutating asset events when resolved. Assets as Entities will enable this!
     // TODO: This Arc exists to allow nested ResolvedSceneRoot::apply when borrowing cached ScenePatch assets (see the ResolvedSceneRoot::apply implementation).
@@ -46,11 +54,52 @@ impl ScenePatch {
             .iter()
             .map(|i| load_from_path.load_from_path_erased(i.type_id, i.path.clone()))
             .collect::<Vec<_>>();
+        let mut authored = HashSet::default();
+        scene.authored_components(&mut |component| {
+            authored.insert(component);
+        });
         ScenePatch {
             scene: Some(Box::new(scene)),
             dependencies,
+            authored,
+            prepared: None,
             resolved: None,
         }
+    }
+
+    /// Resolves `scene` before its dependencies have loaded, where none of them is a scene: a
+    /// resolve reads nothing of any other. For a loader, which has a thread of its own to do it on;
+    /// a large scene's takes the main thread tens of milliseconds. Whoever asks for
+    /// [`Self::resolved`] still waits for the dependencies.
+    pub fn prepare(
+        &mut self,
+        assets: &AssetServer,
+        type_registry: Option<&TypeRegistry>,
+    ) -> Result<(), ResolveSceneError> {
+        let of_scenes = [TypeId::of::<ScenePatch>(), TypeId::of::<SceneListPatch>()];
+        if self
+            .dependencies
+            .iter()
+            .any(|dependency| of_scenes.contains(&dependency.type_id()))
+        {
+            return Ok(());
+        }
+        self.prepared = Some(self.resolve_scene(assets, &Assets::default(), type_registry)?);
+        Ok(())
+    }
+
+    /// `scene` resolved, taken from what [`Self::prepare`] made if it did.
+    pub(crate) fn resolve_scene(
+        &mut self,
+        assets: &AssetServer,
+        patches: &Assets<ScenePatch>,
+        type_registry: Option<&TypeRegistry>,
+    ) -> Result<ResolvedSceneRoot, ResolveSceneError> {
+        if let Some(prepared) = self.prepared.take() {
+            return Ok(prepared);
+        }
+        let scene = self.scene.take().ok_or(ResolveSceneError::MissingScene)?;
+        ResolvedSceneRoot::resolve(scene, assets, patches, type_registry)
     }
 
     /// Resolves the current `scene` (using [`Scene::resolve`]). This should only be called after every dependency has loaded from the `scene`'s
@@ -66,9 +115,7 @@ impl ScenePatch {
         patches: &Assets<ScenePatch>,
         type_registry: Option<&TypeRegistry>,
     ) -> Result<(), ResolveSceneError> {
-        let scene = self.scene.take().ok_or(ResolveSceneError::MissingScene)?;
-        self.resolved = Some(Arc::new(ResolvedSceneRoot::resolve(
-            scene,
+        self.resolved = Some(Arc::new(self.resolve_scene(
             assets,
             patches,
             type_registry,
@@ -143,13 +190,13 @@ pub struct SceneBase(pub String);
 /// hooks and systems add. Recorded by the `.bsn` loader (an instance holds its base's set and its
 /// own); a writer saving the entity writes only these.
 #[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
-pub struct AuthoredComponents(pub bevy_platform::collections::HashSet<core::any::TypeId>);
+pub struct AuthoredComponents(pub HashSet<TypeId>);
 
 /// The components an inheriting scene's `patch #Name { … }` blocks set on this entity, which its
 /// base spawned (see [`DescendantPatch`](crate::DescendantPatch)). A writer saving the inheriting
 /// entity writes those of them that differ from a fresh copy of the base back as `patch` blocks.
 #[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
-pub struct PatchedComponents(pub bevy_platform::collections::HashSet<core::any::TypeId>);
+pub struct PatchedComponents(pub HashSet<TypeId>);
 
 /// Records what the most recent application of a [`ScenePatch`] created on this entity, so that
 /// the scene can be re-applied when its source asset changes (hot reload).

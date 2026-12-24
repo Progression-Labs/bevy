@@ -22,7 +22,7 @@ use thiserror::Error;
 use tracing::error;
 
 use crate::{DynamicScene, DynamicSceneBuildError};
-use bevy_scene::ScenePatch;
+use bevy_scene::{ResolveSceneError, ScenePatch};
 
 /// An [`AssetLoader`] for `.bsn` files, producing a [`ScenePatch`].
 ///
@@ -122,7 +122,17 @@ impl AssetLoader for DynamicBsnLoader {
 
         // (6) Register the scene's asset dependencies and build the asset value. Dependencies are
         //     registered exactly once, here, so `ScenePatch::dependencies` stays authoritative.
-        Ok(ScenePatch::load_with(load_context, scene))
+        let mut patch = ScenePatch::load_with(load_context, scene);
+
+        // (7) Resolve it here, on the loader's thread, unless it includes another scene. A type
+        //     whose reflection data is missing fails the load, as an unknown one does.
+        patch
+            .prepare(
+                load_context.asset_server(),
+                Some(&self.type_registry.read()),
+            )
+            .map_err(|source| DynamicBsnLoaderError::Resolve { path, source })?;
+        Ok(patch)
     }
 
     fn extensions(&self) -> &[&str] {
@@ -274,6 +284,16 @@ pub enum DynamicBsnLoaderError {
         /// The underlying build error.
         #[source]
         source: DynamicSceneBuildError,
+    },
+
+    /// The scene could not be resolved (a value its component's template does not take, ...).
+    #[error("{path}: {source}")]
+    Resolve {
+        /// The asset path that was being loaded.
+        path: String,
+        /// The underlying error.
+        #[source]
+        source: ResolveSceneError,
     },
 
     /// The file inherits from itself (`a.bsn` containing `:"a.bsn"`).
