@@ -1070,6 +1070,19 @@ pub struct Ready {
     pub entity: Entity,
 }
 
+/// An [`Event`] triggered for an entity whose scene was loaded and could not be applied, or not to
+/// its end: what had spawned by then stays, below the entity, and its [`Ready`] does not come.
+///
+/// A scene file that fails to load is the asset server's to report
+/// ([`AssetLoadFailedEvent`](bevy_asset::AssetLoadFailedEvent)).
+#[derive(EntityEvent, Clone, Debug)]
+pub struct Failed {
+    /// The entity the scene was for: the one with the [`ScenePatchInstance`].
+    pub entity: Entity,
+    /// Why.
+    pub error: String,
+}
+
 #[cfg(test)]
 mod tests {
     use crate::test_support::{memory_asset_app, run_app_until, test_app};
@@ -3045,6 +3058,44 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(current_entities, world.entities().count_spawned());
+    }
+
+    /// Whoever waits for a scene's `Ready` is told once when it does not come, whether the scene
+    /// spawns in one go or fails frames into it.
+    #[test]
+    fn a_scene_that_fails_says_so_whole_or_over_frames() {
+        #[derive(Resource, Default)]
+        struct Told {
+            failed: Vec<(Entity, String)>,
+            ready: Vec<Entity>,
+        }
+        for over_frames in [false, true] {
+            let mut app = test_app();
+            app.init_resource::<Told>()
+                .insert_resource(crate::SceneSpawnBudget(Some(core::time::Duration::ZERO)))
+                .add_observer(|failed: On<crate::Failed>, mut told: ResMut<Told>| {
+                    told.failed.push((failed.entity, failed.error.clone()));
+                })
+                .add_observer(|ready: On<Ready>, mut told: ResMut<Told>| {
+                    told.ready.push(ready.entity);
+                });
+            let mut root = app.world_mut().queue_spawn_scene(bsn! {
+                #Root
+                Children [ #A -- #B Fail -- #C ]
+            });
+            if over_frames {
+                root.insert(crate::SpawnOverFrames { whole: 1 });
+            }
+            let root = root.id();
+            for _ in 0..10 {
+                app.update();
+            }
+            let told = app.world().resource::<Told>();
+            assert_eq!(told.failed.len(), 1, "over frames: {over_frames}");
+            assert_eq!(told.failed[0].0, root);
+            assert!(told.failed[0].1.contains("fail!"), "{}", told.failed[0].1);
+            assert!(!told.ready.contains(&root));
+        }
     }
 
     // NOTE: function scene caching is not yet implemented

@@ -623,6 +623,7 @@ pub fn resolve_scene_patches(
     mut waiting: ResMut<WaitingScenes>,
     type_registry: Option<Res<AppTypeRegistry>>,
     mut resolved_once: Local<HashSet<AssetId<ScenePatch>>>,
+    mut commands: Commands,
 ) {
     // Held across every `resolve` below. `Scene::resolve` impls must not write-lock the registry.
     let type_registry_guard = type_registry.as_ref().map(|registry| registry.read());
@@ -659,7 +660,16 @@ pub fn resolve_scene_patches(
                     // A `.bsn` file that no longer parses (or no longer resolves) leaves the
                     // new value with `resolved: None`, and every live instance keeps rendering
                     // the last good version.
-                    Err(err) => error!("Failed to resolve scene {id}: {err}"),
+                    Err(err) => {
+                        error!("Failed to resolve scene {id}: {err}");
+                        // Left waiting: the file may be mended, and is then a scene to spawn.
+                        for &entity in waiting.scene_entities.get(&id).into_iter().flatten() {
+                            commands.trigger(crate::Failed {
+                                entity,
+                                error: err.to_string(),
+                            });
+                        }
+                    }
                 }
             }
             AssetEvent::Removed { id } => {
@@ -831,7 +841,18 @@ fn apply_to_instance(
     if let Some(mut state) = world.get_mut::<SceneInstanceState>(entity) {
         state.spawned = spawned;
     }
+    if let Err(err) = &result {
+        failed(world, entity, err);
+    }
     result
+}
+
+/// Tells whoever waits for `entity`'s scene that its [`Ready`](crate::Ready) does not come.
+fn failed(world: &mut World, entity: Entity, err: &ApplySceneError) {
+    world.trigger(crate::Failed {
+        entity,
+        error: err.to_string(),
+    });
 }
 
 /// Re-applies the (re)loaded [`ScenePatch`] `id` to every already-applied instance of it, and to
@@ -987,6 +1008,9 @@ fn spread(world: &mut World, bundle_scratch: &mut BundleScratch) {
             let spawned = application.into_spawned(instance);
             if let Some(mut state) = world.get_mut::<SceneInstanceState>(instance) {
                 state.spawned = spawned;
+            }
+            if let Err(err) = &ended {
+                failed(world, instance, err);
             }
         }
         if until.is_some_and(|until| Instant::now() >= until) {
