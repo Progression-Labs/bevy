@@ -2411,6 +2411,22 @@ mod tests {
     }
 
     #[test]
+    fn a_type_can_be_freed_aside() {
+        #[derive(Asset, TypePath)]
+        struct Held(std::sync::Arc<()>);
+        let mut app = create_app().0;
+        app.init_asset::<Held>();
+        let mut assets = app.world_mut().resource_mut::<Assets<Held>>();
+        assets.free_aside();
+        let count = std::sync::Arc::new(());
+        drop(assets.add(Held(count.clone())));
+        run_app_until(&mut app, |world| {
+            let gone = world.resource::<Assets<Held>>().is_empty();
+            (gone && std::sync::Arc::strong_count(&count) == 1).then_some(())
+        });
+    }
+
+    #[test]
     fn drops_wait_for_the_lock_and_not_the_frame() {
         let mut app = create_app().0;
         app.init_asset::<TestAsset>();

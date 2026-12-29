@@ -293,6 +293,8 @@ pub struct Assets<A: Asset> {
     /// Assets managed by the `Assets` struct with live strong `Handle`s
     /// originating from `get_strong_handle`.
     duplicate_handles: HashMap<AssetIndex, u16>,
+    /// See [`Self::free_aside`].
+    aside: bool,
 }
 
 impl<A: Asset> Default for Assets<A> {
@@ -306,6 +308,7 @@ impl<A: Asset> Default for Assets<A> {
             hash_map: Default::default(),
             queued_events: Default::default(),
             duplicate_handles: Default::default(),
+            aside: false,
         }
     }
 }
@@ -488,6 +491,13 @@ impl<A: Asset> Assets<A> {
         }
     }
 
+    /// Has the assets whose last handle went freed on the async compute pool, not by
+    /// [`Self::track_assets`]: for a type of megabytes, whose memory takes the system long to take
+    /// back. The handles such an asset holds go with it, so what they held is freed runs later.
+    pub fn free_aside(&mut self) {
+        self.aside = true;
+    }
+
     /// Removes the [`Asset`] with the given `id`.
     ///
     /// The value is given back, for the caller to free once it holds no lock: an image's pixels are
@@ -604,7 +614,11 @@ impl<A: Asset> Assets<A> {
             }
             // The lock is let go before the assets are freed: an image's pixels are megabytes to unmap.
             drop(infos);
-            drop(removed);
+            if assets.aside && !removed.is_empty() {
+                bevy_tasks::AsyncComputeTaskPool::get()
+                    .spawn(async move { drop(removed) })
+                    .detach();
+            }
         }
     }
 
