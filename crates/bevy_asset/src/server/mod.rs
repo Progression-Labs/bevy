@@ -166,6 +166,22 @@ impl AssetServer {
         self.data.infos.write()
     }
 
+    /// [`Self::write_infos`] for a system of the frame, whose work can as well be done by its next
+    /// run: `None` when loading threads keep the lock longer than [`LOCK_WAIT`], for
+    /// [`MOST_PUT_OFF`] runs in a row at the most. `put_off` counts them, and is the system's own.
+    pub(crate) fn write_infos_or_later(
+        &self,
+        put_off: &mut u32,
+    ) -> Option<parking_lot::RwLockWriteGuard<'_, AssetInfos>> {
+        if *put_off >= MOST_PUT_OFF {
+            *put_off = 0;
+            return Some(self.write_infos());
+        }
+        let infos = self.data.infos.try_write_for(LOCK_WAIT);
+        *put_off = if infos.is_some() { 0 } else { *put_off + 1 };
+        infos
+    }
+
     fn read_loaders(&self) -> RwLockReadGuard<'_, AssetLoaders> {
         self.data
             .loaders
@@ -1889,10 +1905,21 @@ impl<'a> LoadBuilder<'a> {
     }
 }
 
+/// How long a system of the frame waits for the server's lock before it leaves its work for its next
+/// run: longer than another such system holds it, far shorter than a frame. A loading thread that
+/// holds it can lose its core meanwhile, and the frame would stand still until it is given one again.
+const LOCK_WAIT: core::time::Duration = core::time::Duration::from_micros(300);
+
+/// How many runs in a row a system may leave its work, before it waits for the lock however long that
+/// takes: a load must be finished, and what was dropped freed, in the end.
+const MOST_PUT_OFF: u32 = 30;
+
 /// A system that manages internal [`AssetServer`] events, such as finalizing asset loads.
-pub fn handle_internal_asset_events(world: &mut World) {
+pub fn handle_internal_asset_events(world: &mut World, mut put_off: Local<u32>) {
     world.resource_scope(|world, server: Mut<AssetServer>| {
-        let mut infos = server.write_infos();
+        let Some(mut infos) = server.write_infos_or_later(&mut put_off) else {
+            return;
+        };
         let var_name = vec![];
         let mut untyped_failures = var_name;
         for event in server.data.asset_event_receiver.try_iter() {
@@ -2074,7 +2101,10 @@ pub fn publish_asset_server_diagnostics(
     asset_server: Res<AssetServer>,
     mut diagnostics: Diagnostics,
 ) {
-    let infos = asset_server.read_infos();
+    // A count for a readout: a run that finds the lock taken goes without, sooner than hold the frame.
+    let Some(infos) = asset_server.data.infos.try_read_for(LOCK_WAIT) else {
+        return;
+    };
     diagnostics.add_measurement(&AssetServer::STARTED_LOAD_COUNT, || {
         infos.stats.started_load_tasks as _
     });

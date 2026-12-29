@@ -2411,6 +2411,27 @@ mod tests {
     }
 
     #[test]
+    fn drops_wait_for_the_lock_and_not_the_frame() {
+        let mut app = create_app().0;
+        app.init_asset::<TestAsset>();
+        let handle = app
+            .world_mut()
+            .resource_mut::<Assets<TestAsset>>()
+            .add(TestAsset);
+        drop(handle);
+
+        // A loading thread holds the lock: the run ends without it, and the asset stays.
+        let server = app.world().resource::<AssetServer>().clone();
+        let held = server.read_infos();
+        app.world_mut().run_schedule(bevy_app::PreUpdate);
+        assert_eq!(app.world().resource::<Assets<TestAsset>>().len(), 1);
+
+        drop(held);
+        app.world_mut().run_schedule(bevy_app::PreUpdate);
+        assert_eq!(app.world().resource::<Assets<TestAsset>>().len(), 0);
+    }
+
+    #[test]
     fn insert_dropped_handle_returns_error() {
         let mut app = create_app().0;
 
