@@ -834,6 +834,8 @@ fn apply_to_instance(
                 .push((entity, Application::new(resolved.clone(), whole)));
             return Ok(());
         }
+        #[cfg(feature = "trace")]
+        let _span = spawn_span(&entity_mut, "whole");
         // `spawned` reuses the previous application's allocation.
         resolved.apply_recording(&mut entity_mut, bundle_scratch, &mut spawned)
     };
@@ -975,6 +977,20 @@ impl SpreadScenes {
     }
 }
 
+/// A span of `instance`'s scene spawning, named by its file: `whole` at once, or a `part` of it.
+#[cfg(feature = "trace")]
+fn spawn_span<'w>(
+    instance: impl Into<bevy_ecs::world::EntityRef<'w>>,
+    how: &'static str,
+) -> tracing::span::EnteredSpan {
+    let path = instance
+        .into()
+        .get::<ScenePatchInstance>()
+        .and_then(|scene| scene.0.path().map(ToString::to_string))
+        .unwrap_or_default();
+    tracing::info_span!("spawn scene", how, path).entered()
+}
+
 /// Goes on with the scenes that spawn over several frames for a [`SceneSpawnBudget`]'s time.
 fn spread(world: &mut World, bundle_scratch: &mut BundleScratch) {
     if world.resource::<SpreadScenes>().0.is_empty() {
@@ -995,7 +1011,11 @@ fn spread(world: &mut World, bundle_scratch: &mut BundleScratch) {
             despawn_all(world, application.into_spawned(instance));
             continue;
         }
-        let ended = application.go_on(world, instance, bundle_scratch, until);
+        let ended = {
+            #[cfg(feature = "trace")]
+            let _span = spawn_span(world.entity(instance), "part");
+            application.go_on(world, instance, bundle_scratch, until)
+        };
         if let Err(err) = &ended {
             error!("Failed to apply the rest of a scene to entity {instance}: {err}");
         }
