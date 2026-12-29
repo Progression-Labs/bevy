@@ -13,7 +13,8 @@ use bevy_text::InlineBox;
 
 /// An inline image
 #[derive(Component, Debug, Clone, Reflect, PartialEq, FromTemplate)]
-#[reflect(Component, Default, Debug, PartialEq, Clone)]
+#[reflect(Component, Default, Debug, PartialEq, Clone, FromTemplate)]
+#[template(reflect)]
 #[require(InlineBox)]
 pub struct InlineImage {
     /// The tint color used to draw the image.

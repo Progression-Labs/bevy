@@ -3600,7 +3600,7 @@ mod tests {
             }
         };
 
-        let resolved = &ResolvedSceneRoot::resolve(Box::new(scene), assets, patches)
+        let resolved = &ResolvedSceneRoot::resolve(Box::new(scene), assets, patches, None)
             .unwrap()
             .scene;
 
@@ -3651,7 +3651,7 @@ mod tests {
             }
         };
 
-        let resolved = &ResolvedSceneListRoot::resolve(Box::new(scene), assets, patches)
+        let resolved = &ResolvedSceneListRoot::resolve(Box::new(scene), assets, patches, None)
             .unwrap()
             .scenes[0];
 

@@ -3955,7 +3955,12 @@ mod tests {
                 VertexAttributeValues::Float32x3(vec![[0.0; 3]]),
             )
             .with_inserted_indices(Indices::U16(vec![0]))
-            .compressed_mesh(MeshAttributeCompressionFlags::COMPRESS_POSITION, false);
+            .compressed_mesh(&crate::MeshCompressionArgs {
+                compress_attributes: MeshAttributeCompressionFlags::COMPRESS_POSITION,
+                ..crate::MeshCompressionArgs::none()
+            })
+            .ok()
+            .expect("compresses");
         assert!(mesh.final_aabb.is_some(), "compression computes the aabb");
         let extracted = mesh.take_gpu_data().expect("extracts");
         assert!(

@@ -381,7 +381,7 @@ pub(crate) fn with_field_reflect_mut(
             let Ok(entity_mut) = world.get_entity_mut(*entity) else {
                 return;
             };
-            let Some(mut reflected) = reflect_component.reflect_mut(entity_mut) else {
+            let Ok(mut reflected) = reflect_component.reflect_mut(entity_mut) else {
                 return;
             };
             if let Ok(target) = reflected.reflect_path_mut(path) {
@@ -406,7 +406,7 @@ pub(crate) fn with_field_reflect_mut(
             let Ok(entity_mut) = world.get_entity_mut(resource_entity) else {
                 return;
             };
-            let Some(mut reflected) = reflect_component.reflect_mut(entity_mut) else {
+            let Ok(mut reflected) = reflect_component.reflect_mut(entity_mut) else {
                 return;
             };
             if let Ok(target) = reflected.reflect_path_mut(path) {

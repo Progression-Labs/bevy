@@ -7,7 +7,7 @@ use bevy_ecs::{
     entity::Entity,
     hierarchy::{ChildOf, Children},
     query::Without,
-    reflect::ReflectComponent,
+    reflect::{ReflectComponent, ReflectFromTemplate},
     schedule::IntoScheduleConfigs,
     system::{ParamSet, Query},
     template::FromTemplate,
@@ -111,7 +111,8 @@ impl Clone for Popover {
 /// A popover is left where it is while its anchor entity is missing or targets another camera.
 /// Clipping and scrolling of the anchor are not taken into account.
 #[derive(Component, FromTemplate, Clone, Copy, Debug, Default, PartialEq, Reflect)]
-#[reflect(Component, Default, Clone, Debug, PartialEq)]
+#[reflect(Component, Default, Clone, Debug, PartialEq, FromTemplate)]
+#[template(reflect)]
 pub enum PopoverAnchor {
     /// Position against the parent UI node.
     #[default]

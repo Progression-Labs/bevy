@@ -16,7 +16,12 @@ use crate::binding::{apply_edit, read_field, InspectorBinding};
 use crate::recurse::{parse_path, BuildCx};
 use crate::widget::ReflectInspectorWidget;
 
-const UNITS: [&str; 9] = ["auto", "px", "%", "vw", "vh", "vmin", "vmax", "em", "rem"];
+/// The units a row offers: those with a number, then the keywords, then `calc`, which is only
+/// ever kept (a function cannot be picked here).
+const UNITS: [&str; 15] = [
+    "auto", "px", "%", "vw", "vh", "vmin", "vmax", "em", "rem", "min", "max", "fit", "fill",
+    "content", "calc",
+];
 
 fn unit_of(val: Val) -> usize {
     match val {
@@ -29,12 +34,18 @@ fn unit_of(val: Val) -> usize {
         Val::VMax(_) => 6,
         Val::Em(_) => 7,
         Val::Rem(_) => 8,
+        Val::MinContent => 9,
+        Val::MaxContent => 10,
+        Val::FitContent => 11,
+        Val::Stretch => 12,
+        Val::Content => 13,
+        Val::Calc { .. } => 14,
     }
 }
 
-fn number_of(val: Val) -> f32 {
+/// The number `val` holds, if its unit has one. A `calc`'s is the scale of its result.
+fn number_of(val: Val) -> Option<f32> {
     match val {
-        Val::Auto => 0.0,
         Val::Px(v)
         | Val::Percent(v)
         | Val::Vw(v)
@@ -42,11 +53,19 @@ fn number_of(val: Val) -> f32 {
         | Val::VMin(v)
         | Val::VMax(v)
         | Val::Em(v)
-        | Val::Rem(v) => v,
+        | Val::Rem(v)
+        | Val::Calc { scalar: v, .. } => Some(v),
+        Val::Auto
+        | Val::MinContent
+        | Val::MaxContent
+        | Val::FitContent
+        | Val::Stretch
+        | Val::Content => None,
     }
 }
 
-fn val_of(unit: usize, number: f32) -> Val {
+/// `current` changed to `unit` and `number`.
+fn val_of(current: Val, unit: usize, number: f32) -> Val {
     match unit {
         1 => Val::Px(number),
         2 => Val::Percent(number),
@@ -56,6 +75,18 @@ fn val_of(unit: usize, number: f32) -> Val {
         6 => Val::VMax(number),
         7 => Val::Em(number),
         8 => Val::Rem(number),
+        9 => Val::MinContent,
+        10 => Val::MaxContent,
+        11 => Val::FitContent,
+        12 => Val::Stretch,
+        13 => Val::Content,
+        14 => match current {
+            Val::Calc { calc, .. } => Val::Calc {
+                calc,
+                scalar: number,
+            },
+            other => other,
+        },
         _ => Val::Auto,
     }
 }
@@ -83,10 +114,10 @@ fn build_val(
         root: Some(cx.root),
         path: parse_path(path),
     };
-    let number = NumericValue::F32(number_of(current));
+    let number = NumericValue::F32(number_of(current).unwrap_or_default());
     let number_binding = binding.clone();
     let rows = list_rows_from_strings(UNITS, Some(unit_of(current)));
-    let number_input: Box<dyn Scene> = if current == Val::Auto {
+    let number_input: Box<dyn Scene> = if number_of(current).is_none() {
         Box::new(bsn! {
             @FeathersNumberInput
             NumberInputPrecision(2)
@@ -165,7 +196,7 @@ fn writeback_number(
     if let Ok(binding) = bindings.get(change.source) {
         let number = change.value;
         edit_val(&mut commands, binding, change.is_final, move |current| {
-            val_of(unit_of(current), number)
+            val_of(current, unit_of(current), number)
         });
     }
 }
@@ -183,11 +214,11 @@ fn writeback_unit(
     };
     let unit = *unit;
     edit_val(&mut commands, binding, true, move |current| {
-        val_of(unit, number_of(current))
+        val_of(current, unit, number_of(current).unwrap_or_default())
     });
 }
 
-/// Keep the number half showing its `Val`, and disabled while the unit is `auto`.
+/// Keep the number half showing its `Val`, and disabled while the unit has no number.
 pub(crate) fn sync_val_numbers(
     world: &mut World,
     roots: impl Fn(&World, &crate::binding::InspectorRoot) -> bool,
@@ -207,12 +238,15 @@ pub(crate) fn sync_val_numbers(
         let Some(Some(val)) = read_field(world, &root, &path, read_val) else {
             continue;
         };
-        let want = NumericValue::F32(number_of(val));
+        let want = NumericValue::F32(number_of(val).unwrap_or_default());
         let mut entity = world.entity_mut(entity);
         if shown != want {
             entity.insert(want);
         }
-        match (val == Val::Auto, entity.contains::<InteractionDisabled>()) {
+        match (
+            number_of(val).is_none(),
+            entity.contains::<InteractionDisabled>(),
+        ) {
             (true, false) => {
                 entity.insert(InteractionDisabled);
             }
@@ -220,6 +254,21 @@ pub(crate) fn sync_val_numbers(
                 entity.remove::<InteractionDisabled>();
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every unit but `calc`, which needs one to start from, is read back as the unit it was set to.
+    #[test]
+    fn units_round_trip() {
+        for unit in 0..UNITS.len() - 1 {
+            let val = val_of(Val::Auto, unit, 3.0);
+            assert_eq!(unit_of(val), unit, "{}", UNITS[unit]);
+            assert_eq!(number_of(val).unwrap_or(3.0), 3.0);
         }
     }
 }

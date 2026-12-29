@@ -234,6 +234,7 @@ mod no_render_tests {
         // configuration does without.
         app.init_asset::<bevy_image::Image>();
         app.init_asset::<bevy_image::TextureAtlasLayout>();
+        app.init_asset::<bevy_image::Svg>();
 
         app.finish();
         app.cleanup();

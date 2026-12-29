@@ -5,7 +5,7 @@ use bevy_ecs::{
     component::Component,
     message::MessageReader,
     query::{Changed, With},
-    reflect::ReflectComponent,
+    reflect::{ReflectComponent, ReflectFromTemplate},
     resource::Resource,
     system::{Query, Res, ResMut},
     template::FromTemplate,
@@ -39,7 +39,8 @@ pub struct ThemedIcon;
 /// The [`ImageNode`] is transparent until the document has loaded. This component does not
 /// change the size of the [`Node`].
 #[derive(Component, Clone, Debug, Default, Reflect, FromTemplate)]
-#[reflect(Component, Default, Clone)]
+#[reflect(Component, Default, Clone, FromTemplate)]
+#[template(reflect)]
 #[require(ImageNode)]
 pub struct SvgIcon {
     /// The SVG document to draw.

@@ -212,7 +212,8 @@ impl Hash for AnimationTargetId {
 /// time. However, you can change [`AnimatedBy`] components at runtime and
 /// link them to a different player.
 #[derive(Clone, Copy, Component, Reflect, Debug, FromTemplate)]
-#[reflect(Component, Clone)]
+#[reflect(Component, Clone, FromTemplate)]
+#[template(reflect)]
 pub struct AnimatedBy(#[entities] pub Entity);
 
 impl AnimationClip {

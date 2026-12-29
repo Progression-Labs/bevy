@@ -525,9 +525,7 @@ impl EntityWorldMutSceneExt for EntityWorldMut<'_> {
         &mut self,
         scenes: impl SceneList,
     ) -> Result<(), SpawnSceneError> {
-        let assets = self.resource::<AssetServer>();
-        let mut patch = SceneListPatch::load(assets, scenes);
-        patch.resolve(assets, self.resource::<Assets<ScenePatch>>())?;
+        let patch = load_and_resolve_list(self.world(), scenes)?;
         let target_entity = self.id();
         self.world_scope(|world| -> Result<(), SpawnSceneError> {
             let entities = patch.spawn(world)?;

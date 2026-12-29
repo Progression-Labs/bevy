@@ -839,15 +839,9 @@ fn apply_choice(value: ChoiceVal, target: &mut Choice) {
     }
 }
 
-/// Reflect's list semantics: elements are patched positionally and the source's tail is appended,
-/// so a shorter list never truncates the destination.
+/// Reflect's list semantics: a list that is set is that list, whatever length the one under it had.
 fn apply_list(source: &[u32], target: &mut Vec<u32>) {
-    for (index, value) in source.iter().enumerate() {
-        match target.get_mut(index) {
-            Some(slot) => *slot = *value,
-            None => target.push(*value),
-        }
-    }
+    source.clone_into(target);
 }
 
 // ===============================================================================================

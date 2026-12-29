@@ -51,6 +51,7 @@ fn app() -> App {
     ));
     app.init_asset::<bevy_image::Image>();
     app.init_asset::<bevy_image::TextureAtlasLayout>();
+    app.init_asset::<bevy_image::Svg>();
     app.register_type::<Probe>();
     app.finish();
     app.cleanup();

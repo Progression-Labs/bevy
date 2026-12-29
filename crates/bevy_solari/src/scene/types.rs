@@ -72,7 +72,8 @@ pub struct RaytracingMesh3d(pub Handle<Mesh>);
 #[derive(
     Component, FromTemplate, Clone, Debug, Default, Deref, DerefMut, Reflect, PartialEq, Eq, From,
 )]
-#[reflect(Component, Default, Clone, PartialEq)]
+#[reflect(Component, Default, Clone, PartialEq, FromTemplate)]
+#[template(reflect)]
 pub struct RaytracingMaterial3d(pub Handle<StandardMaterial>);
 
 impl RaytracingMaterial3d {
