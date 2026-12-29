@@ -26,6 +26,10 @@ thiserror = { version = "2", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 variadics_please = "2.0"
 
+[features]
+# Spans of the scenes spawned, for profiling
+trace = []
+
 [lints]
 workspace = true
 
