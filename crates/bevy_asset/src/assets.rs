@@ -4,7 +4,7 @@ use alloc::{sync::Arc, vec::Vec};
 use bevy_ecs::{
     message::MessageWriter,
     resource::Resource,
-    system::{Res, ResMut, SystemChangeTick},
+    system::{Local, Res, ResMut, SystemChangeTick},
 };
 use bevy_platform::collections::HashMap;
 use bevy_reflect::{Reflect, TypePath};
@@ -489,7 +489,10 @@ impl<A: Asset> Assets<A> {
     }
 
     /// Removes the [`Asset`] with the given `id`.
-    pub(crate) fn remove_dropped(&mut self, index: AssetIndex) {
+    ///
+    /// The value is given back, for the caller to free once it holds no lock: an image's pixels are
+    /// megabytes to unmap.
+    pub(crate) fn remove_dropped(&mut self, index: AssetIndex) -> Option<A> {
         match self.duplicate_handles.get_mut(&index) {
             None => {}
             Some(0) => {
@@ -497,18 +500,19 @@ impl<A: Asset> Assets<A> {
             }
             Some(value) => {
                 *value -= 1;
-                return;
+                return None;
             }
         }
 
-        let existed = self.dense_storage.remove_dropped(index).is_some();
+        let removed = self.dense_storage.remove_dropped(index);
 
         self.queued_events
             .push(AssetEvent::Unused { id: index.into() });
-        if existed {
+        if removed.is_some() {
             self.queued_events
                 .push(AssetEvent::Removed { id: index.into() });
         }
+        removed
     }
 
     /// Returns `true` if there are no assets in this collection.
@@ -567,27 +571,40 @@ impl<A: Asset> Assets<A> {
 
     /// A system that synchronizes the state of assets in this collection with the [`AssetServer`]. This manages
     /// [`Handle`] drop events.
-    pub fn track_assets(mut assets: ResMut<Self>, asset_server: Res<AssetServer>) {
+    ///
+    /// The drops wait, not the frame: while loading threads keep the server's lock from it, they are
+    /// left for the next run (`AssetServer::write_infos_or_later`).
+    pub fn track_assets(
+        mut assets: ResMut<Self>,
+        asset_server: Res<AssetServer>,
+        mut put_off: Local<u32>,
+    ) {
         // Nothing was dropped: there is nothing to keep in step, and so no lock to wait for. One
-        // dropped after this is seen the next frame, as one dropped after the loop is.
-        if assets.handle_provider.drop_receiver.is_empty() {
-            return;
-        }
-        // note that we must hold this lock for the entire duration of this function to ensure
-        // that `asset_server.load` calls that occur during it block, which ensures that
-        // re-loads are kicked off appropriately. This function must be "transactional" relative
-        // to other asset info operations
-        let mut infos = asset_server.write_infos();
-        while let Ok(drop_event) = assets.handle_provider.drop_receiver.try_recv() {
-            if drop_event.asset_server_managed {
-                // the process_handle_drop call checks whether new handles have been created since the drop event was fired, before removing the asset
-                if !infos.process_handle_drop(drop_event.index) {
-                    // a new handle has been created, or the asset doesn't exist
-                    continue;
+        // dropped after this is seen the next frame, as one dropped after the loop is. Freeing an
+        // asset drops the handles it holds, so that is looked for again.
+        while !assets.handle_provider.drop_receiver.is_empty() {
+            // note that we must hold this lock while the events are read to ensure
+            // that `asset_server.load` calls that occur during it block, which ensures that
+            // re-loads are kicked off appropriately. This must be "transactional" relative
+            // to other asset info operations
+            let Some(mut infos) = asset_server.write_infos_or_later(&mut put_off) else {
+                return;
+            };
+            let mut removed = Vec::new();
+            while let Ok(drop_event) = assets.handle_provider.drop_receiver.try_recv() {
+                if drop_event.asset_server_managed {
+                    // the process_handle_drop call checks whether new handles have been created since the drop event was fired, before removing the asset
+                    if !infos.process_handle_drop(drop_event.index) {
+                        // a new handle has been created, or the asset doesn't exist
+                        continue;
+                    }
                 }
-            }
 
-            assets.remove_dropped(drop_event.index.index);
+                removed.extend(assets.remove_dropped(drop_event.index.index));
+            }
+            // The lock is let go before the assets are freed: an image's pixels are megabytes to unmap.
+            drop(infos);
+            drop(removed);
         }
     }
 
