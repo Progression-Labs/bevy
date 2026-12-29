@@ -132,8 +132,14 @@ pub fn create_dark_theme() -> ThemeProps {
             // Button (danger)
             (tokens::BUTTON_DANGER_BG, semantic::FILL_DANGER_DEFAULT),
             (tokens::BUTTON_DANGER_BG_HOVER, semantic::FILL_DANGER_HOVER),
-            (tokens::BUTTON_DANGER_BG_PRESSED, semantic::FILL_DANGER_PRESSED),
-            (tokens::BUTTON_DANGER_BG_DISABLED, semantic::FILL_DANGER_DISABLED),
+            (
+                tokens::BUTTON_DANGER_BG_PRESSED,
+                semantic::FILL_DANGER_PRESSED,
+            ),
+            (
+                tokens::BUTTON_DANGER_BG_DISABLED,
+                semantic::FILL_DANGER_DISABLED,
+            ),
             // Button (plain)
             (tokens::BUTTON_PLAIN_BG, semantic::FILL_NONE),
             (tokens::BUTTON_PLAIN_BG_HOVER, semantic::FILL_ITEM_HOVER),

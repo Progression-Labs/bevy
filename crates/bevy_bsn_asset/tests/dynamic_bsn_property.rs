@@ -50,8 +50,8 @@ use bevy_asset::{
     },
     AssetApp, AssetPlugin,
 };
-use bevy_bsn_syntax::{parse, print_document, BsnDocument};
 use bevy_bsn_asset::{BsnAssetPlugin, DynamicScene};
+use bevy_bsn_syntax::{parse, print_document, BsnDocument};
 use bevy_ecs::{
     entity::Entity,
     hierarchy::{ChildOf, Children},

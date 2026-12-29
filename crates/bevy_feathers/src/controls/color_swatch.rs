@@ -12,10 +12,7 @@ use bevy_scene::prelude::*;
 use bevy_ui::{percent, px, BackgroundColor, Node, PositionType, ZIndex};
 
 use crate::{
-    alpha_pattern::alpha_pattern,
-    constants::size,
-    palette,
-    rounded_corners::RoundedCorners,
+    alpha_pattern::alpha_pattern, constants::size, palette, rounded_corners::RoundedCorners,
 };
 
 /// A color swatch widget.

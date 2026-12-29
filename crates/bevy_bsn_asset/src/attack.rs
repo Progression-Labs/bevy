@@ -96,11 +96,7 @@ fn a1_sibling_base_does_not_leak_cached_context() {
 #[test]
 fn a1_control_no_sibling_base() {
     let mut app = multi_asset_app(&[("c.bsn", "Position { y: 9.0 }")]);
-    let b = scene(
-        &app,
-        "b.bsn",
-        "Children [ Marker -- Position { x: 1.0 } ]",
-    );
+    let b = scene(&app, "b.bsn", "Children [ Marker -- Position { x: 1.0 } ]");
     let world = app.world_mut();
     let id = world.spawn_scene(b).unwrap().id();
     let children = world.entity(id).get::<Children>().unwrap().to_vec();

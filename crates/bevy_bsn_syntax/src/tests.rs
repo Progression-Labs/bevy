@@ -1662,7 +1662,9 @@ fn sources_have_no_bevy_or_std_references() {
         // fully-qualified type path as an example. Neither is a dependency: no other
         // mention of the bevy namespace may appear, because the crate must build without
         // any of it.
-        let scrubbed = source.replace("bevy_bsn_syntax", "").replace(unsupported::USE, "");
+        let scrubbed = source
+            .replace("bevy_bsn_syntax", "")
+            .replace(unsupported::USE, "");
         assert!(
             !scrubbed.contains("bevy_"),
             "{name} references a bevy crate"

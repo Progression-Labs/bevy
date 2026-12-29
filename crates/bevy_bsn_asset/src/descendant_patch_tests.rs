@@ -212,7 +212,8 @@ fn a_name_that_matches_nothing_names_the_scene_the_base_and_the_name() {
 #[test]
 fn a_patch_block_cannot_rename_its_descendant() {
     let (app, _handles) = app_with(&[("a.bsn", "Children [ #X ]")]);
-    let document = bevy_bsn_syntax::parse(":\"a.bsn\"\npatch #X { bevy_ecs::name::Name(\"Y\") }").unwrap();
+    let document =
+        bevy_bsn_syntax::parse(":\"a.bsn\"\npatch #X { bevy_ecs::name::Name(\"Y\") }").unwrap();
     let registry = app
         .world()
         .resource::<bevy_ecs::reflect::AppTypeRegistry>()

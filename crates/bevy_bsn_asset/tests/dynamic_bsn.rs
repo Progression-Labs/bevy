@@ -542,8 +542,13 @@ fn a_bsn_references_another_bsn_by_path() {
     let mut app = test_app(&dir);
 
     let root = spawn_instance(&mut app, "outer.bsn");
-    let nested = app.world().get::<Children>(root).expect("outer spawned its child")[0];
-    run_app_until(&mut app, |app| app.world().get::<Position>(nested).is_some());
+    let nested = app
+        .world()
+        .get::<Children>(root)
+        .expect("outer spawned its child")[0];
+    run_app_until(&mut app, |app| {
+        app.world().get::<Position>(nested).is_some()
+    });
     assert_eq!(app.world().get::<Position>(nested).unwrap().x, 7.0);
 }
 
@@ -1812,23 +1817,34 @@ fn inline_asset_value_is_added_once_with_its_handles() {
     assert_eq!(handle, &world.get::<MaterialRef>(second).unwrap().0);
 
     let materials = world.resource::<Assets<Material>>();
-    assert_eq!(materials.len(), 1, "one inline asset, shared by both spawns");
+    assert_eq!(
+        materials.len(),
+        1,
+        "one inline asset, shared by both spawns"
+    );
     let material = materials.get(handle).unwrap();
     assert_eq!(material.value, 7);
     let texture = material.texture.as_ref().unwrap();
-    assert_eq!(texture.path().map(ToString::to_string).as_deref(), Some("tex.png"));
+    assert_eq!(
+        texture.path().map(ToString::to_string).as_deref(),
+        Some("tex.png")
+    );
 }
 
 #[test]
 fn handle_outside_a_template_needs_the_loader() {
     let mut app = test_app(&Dir::default());
-    let document = bevy_bsn_syntax::parse("MaterialRef(Material { texture: \"tex.png\" })").unwrap();
+    let document =
+        bevy_bsn_syntax::parse("MaterialRef(Material { texture: \"tex.png\" })").unwrap();
     let registry = app.world_mut().resource::<AppTypeRegistry>().clone();
     let error = bevy_bsn_asset::DynamicScene::from_document(&document, "x.bsn", &registry)
         .err()
         .unwrap();
     assert!(
-        matches!(error, bevy_bsn_asset::DynamicSceneBuildError::HandleNeedsLoader { .. }),
+        matches!(
+            error,
+            bevy_bsn_asset::DynamicSceneBuildError::HandleNeedsLoader { .. }
+        ),
         "{error}"
     );
 }

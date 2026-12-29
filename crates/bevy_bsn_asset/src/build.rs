@@ -5,7 +5,9 @@ use alloc::sync::Arc;
 use core::any::TypeId;
 
 use bevy_asset::{AssetPath, UntypedHandle};
-use bevy_bsn_syntax::{BsnDocument, BsnNodeId, BsnNodeKind, BsnPatchPrefix, BsnPath, BsnValue, Span};
+use bevy_bsn_syntax::{
+    BsnDocument, BsnNodeId, BsnNodeKind, BsnPatchPrefix, BsnPath, BsnValue, Span,
+};
 use bevy_ecs::{
     name::Name,
     reflect::{

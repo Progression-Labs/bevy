@@ -1,6 +1,8 @@
 use bevy_app::{Plugin, PostUpdate};
 #[cfg(feature = "render_materials")]
 use bevy_asset::{Asset, Assets};
+#[cfg(feature = "render_materials")]
+use bevy_ecs::query::{Changed, Or};
 use bevy_ecs::{
     change_detection::DetectChangesMut,
     component::Component,
@@ -20,11 +22,9 @@ use bevy_picking::{
     hover::PointerCaptureMap,
     Pickable,
 };
-use bevy_reflect::{prelude::ReflectDefault, Reflect};
-#[cfg(feature = "render_materials")]
-use bevy_ecs::query::{Changed, Or};
 #[cfg(feature = "render_materials")]
 use bevy_reflect::TypePath;
+use bevy_reflect::{prelude::ReflectDefault, Reflect};
 #[cfg(feature = "render_materials")]
 use bevy_render::render_resource::AsBindGroup;
 use bevy_scene::prelude::*;

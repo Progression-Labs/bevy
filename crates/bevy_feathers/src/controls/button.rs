@@ -254,8 +254,12 @@ fn set_button_styles(
     let font_color_token = match (variant, disabled) {
         (ButtonVariant::Primary, true) => tokens::BUTTON_PRIMARY_TEXT_DISABLED,
         (ButtonVariant::Primary, false) => tokens::BUTTON_PRIMARY_TEXT,
-        (ButtonVariant::Normal | ButtonVariant::Plain | ButtonVariant::Danger, true) => tokens::BUTTON_TEXT_DISABLED,
-        (ButtonVariant::Normal | ButtonVariant::Plain | ButtonVariant::Danger, false) => tokens::BUTTON_TEXT,
+        (ButtonVariant::Normal | ButtonVariant::Plain | ButtonVariant::Danger, true) => {
+            tokens::BUTTON_TEXT_DISABLED
+        }
+        (ButtonVariant::Normal | ButtonVariant::Plain | ButtonVariant::Danger, false) => {
+            tokens::BUTTON_TEXT
+        }
     };
 
     let cursor_shape = match disabled {

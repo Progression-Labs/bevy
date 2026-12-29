@@ -1004,8 +1004,8 @@
 pub mod prelude {
     pub use crate::{
         bsn, bsn_list, on, CommandsSceneExt, EntityCommandsSceneExt, EntityWorldMutSceneExt,
-        PatchFromTemplate, PatchTemplate, Scene, SceneComponent, SceneInstanceState, SceneList, ScenePatchInstance,
-        SpawnListSystem, SpawnSystem, WorldSceneExt,
+        PatchFromTemplate, PatchTemplate, Scene, SceneComponent, SceneInstanceState, SceneList,
+        ScenePatchInstance, SpawnListSystem, SpawnSystem, WorldSceneExt,
     };
 }
 

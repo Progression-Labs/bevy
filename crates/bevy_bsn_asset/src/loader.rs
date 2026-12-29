@@ -111,7 +111,8 @@ impl AssetLoader for DynamicBsnLoader {
 
         // (5) Lower the document. `source` here is the asset path string: it gives the document's
         //     `#Name` references a stable identity across reloads of the same file.
-        let mut handles = |type_id, asset_path| load_context.load_builder().load_erased(type_id, asset_path);
+        let mut handles =
+            |type_id, asset_path| load_context.load_builder().load_erased(type_id, asset_path);
         let scene = DynamicScene::from_document_with_handles(
             &document,
             path.clone(),

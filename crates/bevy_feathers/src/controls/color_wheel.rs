@@ -23,9 +23,9 @@ use bevy_picking::{
     hover::PointerCaptureMap,
     Pickable,
 };
-use bevy_reflect::{prelude::ReflectDefault, Reflect};
 #[cfg(feature = "render_materials")]
 use bevy_reflect::TypePath;
+use bevy_reflect::{prelude::ReflectDefault, Reflect};
 #[cfg(feature = "render_materials")]
 use bevy_render::render_resource::AsBindGroup;
 use bevy_scene::prelude::*;
@@ -258,9 +258,7 @@ fn update_wheel_color(
     q_color_wheel: Query<(Entity, Ref<FeathersColorWheel>, Ref<ColorWheelValue>)>,
     q_children: Query<&Children>,
     #[cfg(feature = "render_materials")] q_info: Query<Ref<ComputedUiRenderTargetInfo>>,
-    #[cfg(feature = "render_materials")] q_material_node: Query<
-        &MaterialNode<ColorWheelMaterial>,
-    >,
+    #[cfg(feature = "render_materials")] q_material_node: Query<&MaterialNode<ColorWheelMaterial>>,
     q_computed_node: Query<Ref<ComputedNode>>,
     mut q_transform: Query<&mut UiTransform>,
     #[cfg(feature = "render_materials")] mut r_materials: ResMut<Assets<ColorWheelMaterial>>,

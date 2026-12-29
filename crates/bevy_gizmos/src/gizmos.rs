@@ -91,7 +91,10 @@ impl OwnerRuns {
 
     /// `(first vertex, end vertex, owner)` for a stream of `len` vertices, covering it all.
     pub fn ranges(&self, len: usize) -> impl Iterator<Item = (usize, usize, Option<Entity>)> + '_ {
-        let first = self.0.first().map_or(len, |(start, _)| (*start as usize).min(len));
+        let first = self
+            .0
+            .first()
+            .map_or(len, |(start, _)| (*start as usize).min(len));
         let lead = (first > 0).then_some((0, first, None));
         let runs = self.0.iter().enumerate().map(move |(i, &(start, owner))| {
             let end = self.0.get(i + 1).map_or(len, |(next, _)| *next as usize);
@@ -1107,7 +1110,10 @@ mod owner_tests {
             g.line(Vec3::ZERO, Vec3::Y, WHITE);
         });
         buffer.line(Vec3::ZERO, Vec3::X, WHITE);
-        let ranges: Vec<_> = buffer.list_owners.ranges(buffer.list_positions.len()).collect();
+        let ranges: Vec<_> = buffer
+            .list_owners
+            .ranges(buffer.list_positions.len())
+            .collect();
         assert_eq!(
             ranges,
             vec![
@@ -1137,10 +1143,17 @@ mod owner_tests {
         storage.append_storage(&owned);
         storage.append_storage(&unowned);
         storage.append_storage(&owned);
-        let ranges: Vec<_> = storage.list_owners.ranges(storage.list_positions.len()).collect();
+        let ranges: Vec<_> = storage
+            .list_owners
+            .ranges(storage.list_positions.len())
+            .collect();
         assert_eq!(
             ranges,
-            vec![(0, 2, Some(entity(1))), (2, 6, None), (6, 8, Some(entity(1)))]
+            vec![
+                (0, 2, Some(entity(1))),
+                (2, 6, None),
+                (6, 8, Some(entity(1)))
+            ]
         );
     }
 }
