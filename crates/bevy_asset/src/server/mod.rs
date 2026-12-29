@@ -69,7 +69,11 @@ pub struct AssetServer {
 
 /// Internal data used by [`AssetServer`]. This is intended to be used from within an [`Arc`].
 pub(crate) struct AssetServerData {
-    pub(crate) infos: RwLock<AssetInfos>,
+    /// A fair lock: a loader takes it thousands of times over (a scene file's every handle), and
+    /// the standard library's is taken again by the thread that let it go before one that waits
+    /// has woken. The frame's own systems then stood still for 20 to 80 ms while a big scene file
+    /// was read; `parking_lot` hands it on after half a millisecond.
+    pub(crate) infos: parking_lot::RwLock<AssetInfos>,
     pub(crate) loaders: Arc<RwLock<AssetLoaders>>,
     asset_event_sender: Sender<InternalAssetEvent>,
     asset_event_receiver: Receiver<InternalAssetEvent>,
@@ -148,24 +152,18 @@ impl AssetServer {
                 asset_event_sender,
                 asset_event_receiver,
                 loaders,
-                infos: RwLock::new(infos),
+                infos: parking_lot::RwLock::new(infos),
                 unapproved_path_mode,
             }),
         }
     }
 
-    pub(crate) fn read_infos(&self) -> RwLockReadGuard<'_, AssetInfos> {
-        self.data
-            .infos
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn read_infos(&self) -> parking_lot::RwLockReadGuard<'_, AssetInfos> {
+        self.data.infos.read()
     }
 
-    pub(crate) fn write_infos(&self) -> RwLockWriteGuard<'_, AssetInfos> {
-        self.data
-            .infos
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn write_infos(&self) -> parking_lot::RwLockWriteGuard<'_, AssetInfos> {
+        self.data.infos.write()
     }
 
     fn read_loaders(&self) -> RwLockReadGuard<'_, AssetLoaders> {
@@ -409,7 +407,7 @@ impl AssetServer {
         &self,
         handle: UntypedHandle,
         path: AssetPath<'static>,
-        mut infos: RwLockWriteGuard<AssetInfos>,
+        mut infos: parking_lot::RwLockWriteGuard<AssetInfos>,
         guard: G,
     ) {
         infos.stats.started_load_tasks += 1;
